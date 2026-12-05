@@ -159,14 +159,13 @@ def test_capture_timing_uses_last_voiced_frame_before_commit(tmp_path, monkeypat
     committed = listener.time.monotonic()
     clock = committed
 
-    def transcribe(*args, **kwargs):
+    def transcribe_listener(*args, **kwargs):
         nonlocal clock
         clock += .2
-        return [SimpleNamespace(text="A private fixture transcript")], None
+        return "A private fixture transcript"
 
     monkeypatch.setattr(listener.time, "monotonic", lambda: clock)
-    monkeypatch.setattr(listener.speech_input, "clip_language", lambda *_: "en")
-    mic.stt = SimpleNamespace(transcribe=transcribe)
+    mic.stt = SimpleNamespace(transcribe_listener=transcribe_listener)
     listener.Listener._worker(mic)
     mic._emit.assert_called_once()
     path = tmp_path / listener.voice_timing.FILE

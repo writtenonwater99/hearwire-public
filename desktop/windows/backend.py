@@ -7,11 +7,12 @@ from concurrent.futures import Future, TimeoutError
 import http.client
 import ipaddress
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
 import socket
-from threading import Lock, Thread
+from threading import Event, Lock, Thread, Timer
 import time
 from urllib.parse import urlencode, urlsplit
 
@@ -217,6 +218,11 @@ def _read_profile(path, limit):
         raise UnsafeProfile(path) from None
 
 
+def valid_panel_size(size):
+    return (isinstance(size, (list, tuple)) and len(size) == 2
+            and all(type(value) is int or type(value) is float and isfinite(value) for value in size))
+
+
 def load_settings(path):
     payload = _read_profile(path, SETTINGS_MAX)
     if payload is None:
@@ -228,6 +234,8 @@ def load_settings(path):
     if not isinstance(settings, dict):
         raise BackendError("Expected a desktop settings object.")
     settings.pop("token", None)
+    if not valid_panel_size(settings.get("tray_window_size")):
+        settings.pop("tray_window_size", None)
     return settings
 
 
@@ -434,14 +442,40 @@ def _tailnet_connection(host):
         except (OSError, UnicodeError) as exc:
             raise BackendError("The hub's tailnet name could not be looked up from this PC. "
                                "Check that Tailscale is connected on this PC.") from exc
+        deadline = time.monotonic() + lookup
         error = None
         for candidate in candidates:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out connecting to the hub.")
             try:
-                return socket.create_connection((candidate, port), timeout, source_address)
+                return socket.create_connection((candidate, port), remaining, source_address)
             except OSError as exc:
                 error = exc
         raise error
     return connect
+
+
+def _connect_hub(address, timeout, source_address=None):
+    """Bound public DNS and socket connection attempts."""
+    host, port = address
+    deadline = time.monotonic() + timeout
+    error = OSError("No address for the hub.")
+    for family, kind, protocol, _, target in _lookup(host, port, timeout):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out connecting to the hub.")
+        stream = socket.socket(family, kind, protocol)
+        try:
+            stream.settimeout(remaining)
+            if source_address:
+                stream.bind(source_address)
+            stream.connect(target)
+            return stream
+        except OSError as exc:
+            stream.close()
+            error = exc
+    raise error
 
 
 def _endpoint(url, local):
@@ -478,6 +512,8 @@ class RemoteBackend:
         self._token = token
         self._stream_gate = Lock()
         self._stream_socket = None
+        self._shutdown = Event()
+        self._active_sockets = set()
         self.pairing_rejected = False
         self.on_pairing_rejected = None
 
@@ -494,18 +530,28 @@ class RemoteBackend:
                   receipt_key=None, delivery=False, acknowledgement=False, cancellation=None):
         if self.pairing_rejected:
             raise PairingRejected()
+        if self._shutdown.is_set():
+            raise CancelledRequest()
         if not self.endpoint or not self._token:
             raise BackendError("Configure a hub URL and pairing token for this operation.")
         scheme, host, port = self.endpoint
         # Direct connections use neither proxy settings nor automatic redirects.
         transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-        timeout = 35 if path.startswith(("/v1/utterance", "/v1/thread/dictate")) else (
-            65 if path == "/v1/threads" else (
-            25 if path in ("/v1/events", "/v1/tell", "/v1/thread/message") or path == "/v1/wake" and receipt_key
-            or path.startswith(("/v1/thread?", "/v1/thread/access?", "/v1/t3/")) else 4))
-        conn = transport(host, port, timeout=timeout)
-        if tailnet_name(host):
-            conn._create_connection = _tailnet_connection(host)
+        if path.startswith(("/v1/utterance", "/v1/thread/dictate")):
+            timeout = 35
+        elif path == "/v1/threads":
+            timeout = 65  # Starting a thread can wait on the remote machine twice.
+        elif (path in ("/v1/events", "/v1/tell", "/v1/thread/message")
+              or path == "/v1/wake" and receipt_key
+              or path.startswith(("/v1/thread?", "/v1/thread/access?", "/v1/t3/", "/v1/audio/"))
+              or path.startswith("/v1/voices/") and path.endswith("/preview.m4a")):
+            timeout = 25
+        else:
+            timeout = 4
+        deadline = time.monotonic() + timeout
+        conn = transport(host, port, timeout=min(timeout, LOOKUP_TIMEOUT))
+        conn._create_connection = _tailnet_connection(host) if tailnet_name(host) else _connect_hub
+        stream = timer = None
         try:
             headers = {"Authorization": "Bearer " + self._token}
             if receipt_key is not None:
@@ -518,26 +564,35 @@ class RemoteBackend:
                 raise CancelledRequest()
             conn.connect()
             conn.auto_open = False
-            if ((path.startswith("/v1/voices/") and path.endswith("/preview.m4a"))
-                    or path.startswith("/v1/audio/")):
-                # A cold voice render, or a full spoken-reply download, may take
-                # longer than a normal settings read.
-                conn.sock.settimeout(25)
+            stream = getattr(conn, "sock", None)
             with self._stream_gate:
                 if self.pairing_rejected:
                     raise PairingRejected()
+                if self._shutdown.is_set():
+                    raise CancelledRequest()
                 if stop is not None and stop.is_set():
                     yield None
                     return
+                if stream is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out connecting to the hub.")
+                    stream.settimeout(timeout)
+                    self._active_sockets.add(stream)
+                    if stop is None:
+                        timer = Timer(remaining, self._expire_request, args=(stream,))
+                        timer.daemon = True
+                        timer.start()
+                    else:
+                        self._stream_socket = stream
                 if cancellation is not None:
-                    cancellation.begin(conn.sock)
+                    cancellation.begin(stream)
             conn.request(method or ("GET" if body is None else "POST"), path, body=body, headers=headers)
             if stop is not None:
                 with self._stream_gate:
                     if stop.is_set() or self.pairing_rejected:
                         yield None
                         return
-                    self._stream_socket = getattr(conn, "sock", None)
             with conn.getresponse() as response:
                 if response.status == 401:
                     with self._stream_gate:
@@ -573,24 +628,42 @@ class RemoteBackend:
                         raise BackendError("The hub returned an invalid acknowledgement.")
                 if self.pairing_rejected:
                     raise PairingRejected()
+                if self._shutdown.is_set():
+                    raise CancelledRequest()
                 yield response
         except (http.client.HTTPException, OSError, ValueError):
             raise BackendError("Hub connection failed or returned invalid data.") from None
         finally:
+            if timer is not None:
+                timer.cancel()
             if cancellation is not None:
                 cancellation.clear_socket()
-            if stop is not None:
-                with self._stream_gate:
+            with self._stream_gate:
+                self._active_sockets.discard(stream)
+                if self._stream_socket is stream:
                     self._stream_socket = None
             conn.close()
+
+    def _expire_request(self, stream):
+        with self._stream_gate:
+            if stream in self._active_sockets:
+                interrupt_socket(stream)
+
+    def shutdown(self):
+        with self._stream_gate:
+            self._shutdown.set()
+            for stream in self._active_sockets:
+                interrupt_socket(stream)
 
     def interrupt_events(self):
         with self._stream_gate:
             if self._stream_socket is not None:
                 interrupt_socket(self._stream_socket, close=self.pairing_rejected)
 
-    def _json(self, path, obj=None, **options):
+    def _json(self, path, obj=None, *, raw_delivery=False, **options):
         body = json_body(obj) if obj is not None else None
+        if raw_delivery:
+            options["delivery"] = True
         with self._response(path, body, **options) as response:
             limit = 4 * 1024 * 1024
             payload = response.read(limit + 1)
@@ -599,6 +672,10 @@ class RemoteBackend:
             data = self._object(payload)
             if self.pairing_rejected:
                 raise PairingRejected()
+            if self._shutdown.is_set():
+                raise CancelledRequest()
+            if raw_delivery:
+                return DeliveryReply(data, response.status)
             return self._delivery_response(response.status, data) if options.get("delivery") else data
 
     @staticmethod
@@ -660,8 +737,29 @@ class RemoteBackend:
         return cards
 
     def attention_threads(self, *, snoozed=False):
-        filters = {"snoozed": "true"} if snoozed else {"status": "needs", "snoozed": "false", "settled": "false"}
-        listing = self._json("/v1/inbox?" + urlencode(filters))
+        if snoozed:
+            listing = self._json("/v1/inbox?snoozed=true")
+        else:
+            filters = {"snoozed": "false", "settled": "false"}
+            try:
+                listing = self._json("/v1/inbox?" + urlencode(dict(needs_you="true", **filters)), setting=True)
+            except SettingError as exc:
+                if exc.status == 403:
+                    raise ScopeError("This PC is limited to its own machine.") from None
+                if exc.status != 400:
+                    raise
+                listing = self._json("/v1/inbox?" + urlencode(dict(status="needs", **filters)))
+        return self._inbox_rows(listing)
+
+    def inbox_thread_state(self, origin, thread):
+        if not store.ID.fullmatch(origin) or not store.THREAD.fullmatch(thread):
+            raise BackendError("Invalid thread identity.")
+        listing = self._json("/v1/inbox?" + urlencode({"origin": origin}))
+        rows, _issues = self._inbox_rows(listing)
+        return next((row for row in rows if (row["origin"], row["thread"]) == (origin, thread)), None)
+
+    @staticmethod
+    def _inbox_rows(listing):
         projects, issues = listing.get("projects"), listing.get("issues")
         invalid = "The hub returned an unreadable inbox listing."
         if not isinstance(projects, list) or not isinstance(issues, list):
@@ -800,7 +898,7 @@ class RemoteBackend:
             self._local_voice_closed = True
             decoder, self._local_voice = self._local_voice, None
         if decoder is not None:
-            decoder.set_idle_unload(0)
+            decoder.close_in_background()
 
     def _local_transcription(self, pcm, hints, *, partial=False):
         from stt import ModelUnavailable
@@ -1090,7 +1188,27 @@ class RemoteBackend:
             payload["image"] = encoded_jpegs[0]
         else:
             payload["images"] = list(encoded_jpegs)
-        return self._json("/v1/t3/photo", payload, delivery=True)
+        reply = self._json("/v1/t3/photo", payload, raw_delivery=True)
+        status = reply.http_status
+        if status == 200 and reply.get("ok") is True:
+            return reply
+        reason = reply.get("error") or reply.get("code")
+        if isinstance(reason, str) and reason:
+            reason = "".join(char for char in reason.replace(self._token, "[pairing code]")[:300] if char.isprintable())
+            message = {
+                "photo_unconfirmed": "The hub couldn’t confirm photo delivery. Check the thread before retrying.",
+                "photo_prepare_failed": "The thread’s machine couldn’t upload the photos.",
+                "photo_runtime": "The thread’s machine can’t send photos in its current mode.",
+                "write_refused": "The thread refused the photo send.",
+                "unsupported": "This thread or hub doesn’t support this photo send.",
+                "forbidden": "This PC is not allowed to send photos to this thread.",
+                "not_found": "The requested thread is unavailable.",
+            }.get(reason, reason)
+            if message:
+                raise BackendError(message)
+        if status != 200:
+            raise BackendError(f"The hub didn’t confirm the photo send (HTTP {status}).")
+        raise BackendError("The hub didn’t confirm the photo send.")
 
     def t3_attachment(self, origin, thread, ref, *, max_bytes=8 * 1024 * 1024):
         """Fetch full attachment bytes across bounded 192 KiB /v1/t3/attachment chunks."""
@@ -1126,10 +1244,10 @@ class RemoteBackend:
         return self._json("/v1/inbox/pin", {"origin": origin, "thread": thread, "pinned": bool(pinned), "confirmed": True},
                           acknowledgement=True)
 
-    def inbox_settle(self, origin, thread, _settled=True):
+    def inbox_settle(self, origin, thread, settled=True):
         if not store.ID.fullmatch(origin) or not store.THREAD.fullmatch(thread):
             raise BackendError("Invalid thread identity.")
-        return self._json("/v1/inbox/settle", {"origin": origin, "thread": thread, "confirmed": True},
+        return self._json("/v1/inbox/settle", {"origin": origin, "thread": thread, "settled": bool(settled), "confirmed": True},
                           acknowledgement=True)
 
     def inbox_snooze(self, origin, thread, until_timestamp):
@@ -1369,14 +1487,15 @@ class LocalBackend(RemoteBackend):
             recognizer = self._recognizer
             self._recognizer = self._verifier = None
         if recognizer:
-            recognizer[1].set_idle_unload(0)
+            recognizer[1].close_in_background()
 
     def set_low_resource(self, enabled):
         super().set_low_resource(enabled)
         with self._voice_lock:
-            if self._recognizer:
-                from stt import options
-                self._recognizer[1].set_idle_unload(options(self._voice_settings)["idle_unload_s"])
+            recognizer = self._recognizer
+        if recognizer is not None:
+            from stt import options
+            recognizer[1].set_idle_unload(options(self._voice_settings)["idle_unload_s"])
 
     @property
     def push_enabled(self):

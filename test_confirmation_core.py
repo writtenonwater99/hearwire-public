@@ -153,6 +153,11 @@ def test_usage_limit_failure_and_waiting_on_helpers_are_read(t3):
     add_item(writer, "w3", "busy", "r4", 1, "dynamic_tool", "running", toolName="t3-code.delegate_task",
              input={"mode": "wait"})
     add_item(writer, "c1", "busy", "r4", 2, "command_execution", "running")
+    for thread, run, kind in (("unknown-tool", "r5", "dynamic_tool"), ("unknown-subagent", "r6", "subagent")):
+        add_thread(writer, thread, now)
+        add_run(writer, run, thread, 1, "running", now)
+        add_item(writer, "wait-" + run, thread, run, 1, "dynamic_tool", "running", toolName="t3_thread_wait")
+        add_item(writer, "live-" + run, thread, run, 2, kind, "running")
     writer.commit()
     rows = polled(reader)
     limited = rows["limited"]
@@ -161,6 +166,7 @@ def test_usage_limit_failure_and_waiting_on_helpers_are_read(t3):
     assert rows["broken"]["error_class"] == "provider_error" and "limit_reset_at" not in rows["broken"]
     assert rows["waiting"]["blocked_on_wait"] is True
     assert "blocked_on_wait" not in rows["busy"]  # other live work: still working, not waiting
+    assert all("blocked_on_wait" not in rows[thread] for thread in ("unknown-tool", "unknown-subagent"))
 
 
 def test_cancelled_queued_message_keeps_the_last_run_that_ran(t3):
@@ -279,7 +285,7 @@ def test_rollup_approval_and_user_only_but_never_plain_child_questions():
     # An approval walks up the whole subagent chain; the plain question rolls nowhere.
     assert found[("mac", "lead")]["kind"] == found[("mac", "root")]["kind"] == "approval"
     assert found[("mac", "root")]["child_id"] == "approver" and found[("mac", "root")]["count"] == 1
-    assert found[("mac", "solo")] == dict(kind="user_input", child_id="card", child_title="Card", count=1,
+    assert found[("mac", "solo")] == dict(kind="user_input", child_id="card", child_title="Card", revision="run:card", count=1,
                                               user_only=True, at=now)
     assert ("mac", "quiet") not in found   # native, ended and non-blocking helpers never raise a hand
     assert found[("mac", "chat-host")]["kind"] == "user_input"   # a side chat asks its user directly
@@ -503,3 +509,50 @@ def test_hub_announcements_follow_silent_baseline(tmp_path):
         (event, data), = events(client)
     assert event == "finished" and data["status_detail"] == "stopped" and data["announcement"] == "Stopped"
     assert listing_rows(service)["t"]["status"] == "done"  # never an unseen completion
+
+
+def test_snooze_stays_awake_after_resolution_and_restart(tmp_path):
+    now = time.time()
+    deadline = now + 3600
+    snooze = dict(snoozed_at=now - 10, snoozed_until=deadline)
+    service = Hub(tmp_path, machine="laptop")
+    snapshot(tmp_path, "laptop", rec("t", now, "needs", "request:review", pending_request=request(at=now), **snooze))
+    refresh_now(service)
+    assert listing_rows(service)["t"]["woke_at"] == now
+    snapshot(tmp_path, "laptop", rec("t", now + 1, **snooze))
+    restarted = Hub(tmp_path, machine="laptop")
+    refresh_now(restarted)
+    row = listing_rows(restarted)["t"]
+    assert (row["woke_at"], row["effective_snoozed"]) == (now, False)
+
+    snapshot(tmp_path, "laptop", rec("t", now + 2, snoozed_at=now + 1, snoozed_until=deadline))
+    refresh_now(restarted)
+    row = listing_rows(restarted)["t"]
+    assert (row["woke_at"], row["effective_snoozed"]) == (None, True)
+
+
+def test_replacing_own_and_helper_requests_emits_new_needs_events(tmp_path):
+    service = Hub(tmp_path, machine="laptop")
+    now = time.time()
+
+    def update(own_revision, own_kind, child_revision):
+        snapshot(tmp_path, "laptop",
+                 rec("own", now, "needs", own_revision, pending_request=request(own_kind, now)),
+                 rec("root", now, "working", "working:r", run_status="running"),
+                 rec("child", now, "needs", child_revision, parent="root", lineage="subagent",
+                     run_status="running", pending_request=request("approval", now)))
+        refresh_now(service)
+
+    with service.subscribe() as client:
+        client.get_nowait()
+        update("request:own", "approval", "request:child1")
+        assert events(client) == []
+        update("request:own", "user_input", "request:child2")
+        changed = {row["thread"]: row for event, row in events(client) if event == "needs"}
+        assert changed["own"]["request_kind"] == "user_input"
+        assert changed["root"]["child_request"]["kind"] == "approval"
+        assert "revision" not in changed["root"]["child_request"]
+        update("request:next", "user_input", "request:child2")
+        assert [row["thread"] for event, row in events(client) if event == "needs"] == ["own"]
+        update("request:next", "user_input", "request:child2")
+        assert events(client) == []

@@ -111,7 +111,12 @@ def test_switch_during_targeted_skip(request, tmp_path, monkeypatch, sender, lat
         monkeypatch.setattr(listener, 'cfg', lambda: {})
         monkeypatch.setattr(wake_cli, 'profile_root', lambda: tmp_path)
         tray._verifier = tmp_path, Mock(verify_pcm=Mock(return_value='off'))
-        tray._recognizer = ('small.en', 'en', False), Mock(transcribe_for_review=Mock(return_value=('Skip.', 'en', False)))
+        import stt
+
+        # The recognizer cache key now includes the decoding options, so a hand-built cache
+        # entry no longer matched and the real model was loaded: hand the fake out instead.
+        decoder = Mock(transcribe_for_review=Mock(return_value=('Skip.', 'en', False)))
+        monkeypatch.setattr(stt, 'SpeechToText', Mock(return_value=decoder))
         wav = pcm_wav([bytes(FRAME_BYTES)])
 
     def dispatch():

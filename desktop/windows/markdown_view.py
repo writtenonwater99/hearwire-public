@@ -5,6 +5,8 @@ from io import BytesIO
 import re
 import webbrowser
 
+from .backend import ScopeError
+
 
 _MD_CACHE_MAX = 512
 _MD_CACHE: OrderedDict[str, tuple] = OrderedDict()
@@ -248,7 +250,7 @@ def _open_link(url: str):
 
 
 def insert_rich_transcript(read, transcript, dialog, *, controller=None, origin="", thread="",
-                           image_cache=None, on_subagent_click=None):
+                           image_cache=None, on_subagent_click=None, on_scope_error=None):
     """Render structured Markdown, code Copy buttons, clickable subagents, and inline images into ``read``.
 
     Also records ``frame['rich_start']`` and ``frame['rich_end']`` indices so scroll anchors and
@@ -342,23 +344,31 @@ def insert_rich_transcript(read, transcript, dialog, *, controller=None, origin=
                 if copy_icon is not None:
                     copy_btn.configure(image=copy_icon, compound="left")
 
-                def _reset_copy(btn=copy_btn, ico=copy_icon):
-                    if btn.winfo_exists():
-                        btn.configure(text="Copy")
-                        if ico is not None:
-                            btn.configure(image=ico, compound="left")
+                def _cancel_reset(btn=copy_btn):
+                    if btn.copy_reset is not None:
+                        btn.after_cancel(btn.copy_reset)
+                        btn.copy_reset = None
 
-                def _copy(code=b_content, btn=copy_btn, c_ico=check_icon):
+                def _reset_copy(btn=copy_btn, ico=copy_icon):
+                    btn.copy_reset = None
+                    btn.configure(text="Copy")
+                    if ico is not None:
+                        btn.configure(image=ico, compound="left")
+
+                def _copy(code=b_content, btn=copy_btn, c_ico=check_icon, reset=_reset_copy, cancel=_cancel_reset):
                     try:
                         read.clipboard_clear()
                         read.clipboard_append(code)
                         btn.configure(text="Copied")
                         if c_ico is not None:
                             btn.configure(image=c_ico, compound="left")
-                        read.after(1400, _reset_copy)
+                        cancel()
+                        btn.copy_reset = btn.after(1400, reset)
                     except Exception:
                         pass
 
+                copy_btn.copy_reset = None
+                copy_btn.bind("<Destroy>", lambda _event, cancel=_cancel_reset: cancel(), add="+")
                 copy_btn.configure(command=_copy)
                 read.window_create("end", window=copy_btn, padx=dialog.px(4))
                 read.insert("end", "\n" + b_content, ("md_code_block",))
@@ -368,12 +378,13 @@ def insert_rich_transcript(read, transcript, dialog, *, controller=None, origin=
         if isinstance(content_blocks, list):
             for cblock in content_blocks:
                 if isinstance(cblock, dict) and cblock.get("type") == "image":
-                    _insert_message_image(read, dialog, controller, origin, thread, cblock, turn_tag, image_cache)
+                    _insert_message_image(read, dialog, controller, origin, thread, cblock, turn_tag,
+                                          image_cache, on_scope_error)
 
         frame["rich_end"] = read.index("end-1c")
 
 
-def _insert_message_image(read, dialog, controller, origin, thread, cblock, turn_tag, image_cache):
+def _insert_message_image(read, dialog, controller, origin, thread, cblock, turn_tag, image_cache, on_scope_error):
     from tkinter import Label
 
     encoded = cblock.get("bytes")
@@ -410,13 +421,15 @@ def _insert_message_image(read, dialog, controller, origin, thread, cblock, turn
                        background=dialog.theme.colors["card"], padx=dialog.px(8), pady=dialog.px(4))
         read.window_create("end", window=holder, padx=dialog.px(6), pady=dialog.px(4))
 
+        backend = controller.backend
+
         def fetch():
-            return controller.backend.t3_attachment(origin, thread, ref)
+            return backend.t3_attachment(origin, thread, ref)
 
         def loaded(data):
-            cache[ref] = data
             if not holder.winfo_exists():
                 return
+            cache[ref] = data
             photo, pil_img = _thumbnail_photo(read, data, max_thumb_w, max_thumb_h)
             if photo is not None:
                 read._hw_images.append(photo)
@@ -426,8 +439,10 @@ def _insert_message_image(read, dialog, controller, origin, thread, cblock, turn
             else:
                 holder.configure(text="🖼 Image preview unavailable")
 
-        def failed(_exc):
-            if holder.winfo_exists():
+        def failed(exc):
+            if isinstance(exc, ScopeError) and on_scope_error is not None:
+                on_scope_error(exc)
+            elif holder.winfo_exists():
                 holder.configure(text="🖼 Image unavailable")
 
         controller.submit(controller.readers, fetch, loaded, failed, show_scope_notice=False)

@@ -334,11 +334,17 @@ class HubServer(ThreadingHTTPServer):
         pass
 
 
-def read_bounded(handler, limit):
+def check_body_size(size, limit, *, oversized=False):
+    if size > limit and oversized:
+        raise BodyError(413, "body_too_large")
+    if not 0 < size <= limit:
+        raise BodyError(400, "invalid_input")
+
+
+def read_bounded(handler, limit, *, oversized=False):
     cached = getattr(handler, "_receipt_body", None)
     if cached is not None:
-        if len(cached) > limit:
-            raise BodyError(400, "invalid_input")
+        check_body_size(len(cached), limit, oversized=oversized)
         return cached
     headers = handler.headers
     lengths = headers.get_all("Content-Length", [])
@@ -346,8 +352,7 @@ def read_bounded(handler, limit):
             or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
         raise BodyError(400, "invalid_input")
     size = int(lengths[0])
-    if not 0 < size <= limit:
-        raise BodyError(400, "invalid_input")
+    check_body_size(size, limit, oversized=oversized)
     deadline = time.monotonic() + REQUEST_TIMEOUT
     body = bytearray()
     try:

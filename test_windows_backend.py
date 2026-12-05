@@ -323,3 +323,115 @@ def test_digest_read_aloud_rejects_empty_ack(reply):
     client._json = Mock(return_value=reply)
     with pytest.raises(backend.BackendError, match="Couldn't confirm"):
         client.digest("pc", speak=True)
+
+
+def test_needs_you_falls_back_only_on_an_old_hubs_filter_refusal():
+    from unittest.mock import call
+
+    client = backend.RemoteBackend("https://hub.test", "fixture")
+    listing = {"projects": [], "issues": []}
+    client._json = Mock(side_effect=[backend.SettingError(400), listing])
+    assert client.attention_threads() == ([], [])
+    assert client._json.call_args_list == [
+        call("/v1/inbox?needs_you=true&snoozed=false&settled=false", setting=True),
+        call("/v1/inbox?status=needs&snoozed=false&settled=false"),
+    ]
+    client._json = Mock(side_effect=backend.SettingError(403))
+    with pytest.raises(backend.ScopeError):
+        client.attention_threads()
+    client._json.assert_called_once()
+
+
+@pytest.mark.parametrize(("status", "body", "message"), [
+    (200, {"ok": False}, "didn’t confirm"),
+    (200, {"ok": 1}, "didn’t confirm"),
+    (202, {"ok": True}, "HTTP 202"),
+    (409, {"error": "write_refused"}, "refused the photo send"),
+    (409, {"code": "photo_unconfirmed"}, "Check the thread before retrying"),
+])
+def test_photo_requires_a_positive_http_200_acknowledgement(monkeypatch, status, body, message):
+    response = Response(json.dumps(body).encode())
+    response.status = status
+    connection = Mock()
+    connection.getresponse.return_value = response
+    monkeypatch.setattr(backend.http.client, "HTTPSConnection", Mock(return_value=connection))
+    client = backend.RemoteBackend("https://hub.test", "fixture")
+
+    with pytest.raises(backend.BackendError, match=message):
+        client.t3_photo("pc", "target", ["encoded"], caption="caption", attempt="retry-id")
+
+    response = Response(b'{"ok": true}')
+    connection.getresponse.return_value = response
+    assert client.t3_photo("pc", "target", ["encoded"], caption="caption", attempt="retry-id") == {"ok": True}
+    assert all(json.loads(request.kwargs["body"])["attempt"] == "retry-id"
+               for request in connection.request.call_args_list)
+
+
+def test_shutdown_interrupts_a_request_before_its_thread_start_timeout():
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received, release = threading.Event(), threading.Event()
+
+    class SilentHub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            received.set()
+            release.wait(5)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SilentHub) as server, ThreadPoolExecutor() as workers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = backend.RemoteBackend(f"http://127.0.0.1:{server.server_port}", "fixture")
+        result = workers.submit(client.start_thread, {})
+        try:
+            assert received.wait(2)
+            client.shutdown()
+            with pytest.raises(backend.BackendError):
+                result.result(timeout=2)
+            with pytest.raises(backend.CancelledRequest):
+                client.state()
+        finally:
+            release.set()
+            server.shutdown()
+
+
+def test_close_voice_detaches_before_an_active_decoder_releases_its_lock():
+    from stt import ModelUnavailable, SpeechToText
+
+    client = backend.RemoteBackend(None, "fixture")
+    decoder = client._local_voice = SpeechToText()
+    decoder._models["en"] = object()
+    unloaded, closed = threading.Event(), threading.Event()
+    unload = decoder.unload
+
+    def signal_unload():
+        unload()
+        unloaded.set()
+
+    decoder.unload = signal_unload
+
+    def close():
+        client.close_voice()
+        closed.set()
+
+    with decoder._lock:
+        worker = threading.Thread(target=close, daemon=True)
+        worker.start()
+        assert closed.wait(1)
+        assert client._voice_decoder() is None
+        assert decoder._models and not unloaded.is_set()
+    worker.join(1)
+    assert unloaded.wait(1)
+    assert not decoder._models
+    with pytest.raises(ModelUnavailable, match="decoder has closed"):
+        decoder.transcribe_for_review(())
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_panel_dimensions_are_discarded_when_loading(tmp_path, invalid):
+    from desktop.windows.tray import Tray
+
+    path = tmp_path / "tray.json"
+    backend.save_settings(path, {"tray_window_size": [invalid, 560]})
+    assert "tray_window_size" not in backend.load_settings(path)
+    assert Tray._valid_custom_size([408, invalid]) is None

@@ -24,10 +24,7 @@ VOICE_MAX = 4 * 1024 * 1024
 
 def body(handler, media, cap):
     approvals.require(handler.headers.get("Content-Type", "").partition(";")[0].strip().lower() == media)
-    size = handler.headers.get("Content-Length", "")
-    if re.fullmatch(r"[0-9]{1,10}", size) and int(size) > cap:
-        raise BodyError(413, "body_too_large")
-    return read_bounded(handler, cap)
+    return read_bounded(handler, cap, oversized=True)
 
 
 def json_body(handler, cap=wire.BODY_MAX):
@@ -105,7 +102,6 @@ def dispatch(handler):
     relay = path == RELAY or path.startswith(RELAY + "/")
     if not relay and path != APP and not path.startswith(APP + "/"):
         return False
-    handler.rich_response = True
     state = handler.hub.approvals
     origin = device = key = None
     try:

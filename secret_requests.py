@@ -423,7 +423,6 @@ def dispatch(handler):
     relay = path == RELAY or path.startswith(RELAY + "/")
     if not relay and path not in (APP, SETTINGS) and not path.startswith(APP + "/"):
         return False
-    handler.rich_response = True
     service = handler.hub.secret_requests
     origin = device = None
     try:

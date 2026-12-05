@@ -46,7 +46,7 @@ def no_network(monkeypatch):
 def test_contract_constants_are_fixed_https_addresses():
     assert feed.FEED_URL == "https://hearwire.com/releases/v1.json"
     assert {platform: feed.download_page(platform) for platform in feed.PLATFORMS} == {
-        "windows": "https://hearwire.com/#apps", "linux": "https://hearwire.com/downloads/linux/",
+        "windows": "https://hearwire.com/#apps", "linux": "https://hearwire.com/#apps",
         "macos": "https://hearwire.com/downloads/macos/", "ios": "https://hearwire.com/downloads/ios/"}
     with pytest.raises(ValueError):
         feed.download_page("../../elsewhere")
@@ -56,7 +56,7 @@ def test_installed_release_matches_the_package_and_sets_the_windows_baseline():
     project = tomllib.loads(Path(__file__).with_name("pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert feed.VERSION == project["version"] == "0.1.0"
     # Windows 0.1.0 shipped unnumbered (build 1); this notice-capable build must compare above it.
-    assert feed.installed("windows") == feed.Release((0, 1, 0), 2)
+    assert feed.installed("windows") == feed.Release((0, 1, 0), 5)
     assert feed.installed("windows") > feed.Release((0, 1, 0), 1)
     assert all(build >= 1 for build in feed.BUILDS.values()) and set(feed.BUILDS) == {"windows", "linux"}
 
@@ -125,8 +125,8 @@ def test_a_newer_schema_is_reported_as_unsupported_not_broken():
 
 
 @pytest.mark.parametrize("offered,expected", [
-    (("0.1.0", 2), feed.CURRENT),
-    (("0.1.0", 3), feed.NEWER),       # same version, later build
+    (("0.1.0", 5), feed.CURRENT),
+    (("0.1.0", 6), feed.NEWER),       # same version, later build
     (("0.1.0", 1), feed.OLDER),       # the unnumbered 0.1.0 that shipped before this build
     (("0.1.1", 1), feed.NEWER),       # a later version wins with any build
     (("0.10.0", 1), feed.NEWER),      # numeric, not text, comparison
@@ -281,20 +281,20 @@ def no_git(monkeypatch):
 
 
 @pytest.mark.parametrize("data,code,expected", [
-    (with_windows("0.3.1", 1), 0, ["Installed: Hearwire 0.1.0 (build 2) for Windows",
+    (with_windows("0.3.1", 1), 0, ["Installed: Hearwire 0.1.0 (build 5) for Windows",
                                    "Published: Hearwire 0.3.1 (build 1)",
                                    "Hearwire 0.3.1 (build 1) is available for Windows.",
                                    "Download page: https://hearwire.com/#apps"]),
-    (with_windows("0.1.0", 2), 0, ["Installed: Hearwire 0.1.0 (build 2) for Windows",
-                                   "Published: Hearwire 0.1.0 (build 2)", "Hearwire is up to date."]),
-    (with_windows("0.1.0", 1), 0, ["Installed: Hearwire 0.1.0 (build 2) for Windows",
+    (with_windows("0.1.0", 5), 0, ["Installed: Hearwire 0.1.0 (build 5) for Windows",
+                                   "Published: Hearwire 0.1.0 (build 5)", "Hearwire is up to date."]),
+    (with_windows("0.1.0", 1), 0, ["Installed: Hearwire 0.1.0 (build 5) for Windows",
                                    "Published: Hearwire 0.1.0 (build 1)",
                                    "This build is newer than the published release, 0.1.0 (build 1)."]),
-    (encoded({"schema": 1, "releases": {}}), 0, ["Installed: Hearwire 0.1.0 (build 2) for Windows",
+    (encoded({"schema": 1, "releases": {}}), 0, ["Installed: Hearwire 0.1.0 (build 5) for Windows",
                                                  "No Windows release is published yet."]),
-    (feed.FeedError(feed.NO_FEED), 1, ["Installed: Hearwire 0.1.0 (build 2) for Windows",
+    (feed.FeedError(feed.NO_FEED), 1, ["Installed: Hearwire 0.1.0 (build 5) for Windows",
                                        "No releases are published yet."]),
-    (feed.FeedError(feed.OFFLINE), 1, ["Installed: Hearwire 0.1.0 (build 2) for Windows",
+    (feed.FeedError(feed.OFFLINE), 1, ["Installed: Hearwire 0.1.0 (build 5) for Windows",
                                        "Couldn’t reach hearwire.com. Check your connection and try again."]),
 ])
 def test_update_check_reports_without_touching_git(monkeypatch, tmp_path, no_git, data, code, expected):

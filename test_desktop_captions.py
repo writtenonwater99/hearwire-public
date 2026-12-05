@@ -139,7 +139,7 @@ def test_caption_view_reserves_height_and_drops_text_and_reader_when_unavailable
     theme = Mock(px=lambda x: x, low_resource_preference=True, mode="dark", accent_colors=False,
                  body_font=font, title_font=font, colors={"bg": "#11141A", "fg": "#FFF", "muted": "#EEE"})
     theme.glass_text_active.return_value = False
-    tray = SimpleNamespace(root=SimpleNamespace(theme=theme))
+    tray = SimpleNamespace(root=SimpleNamespace(theme=theme), controller=SimpleNamespace(default_voice_name="Bella"))
     parent, heading = object(), object()
     viewport = Mock(winfo_viewable=Mock(return_value=True))
     allowed = Mock(return_value=True)

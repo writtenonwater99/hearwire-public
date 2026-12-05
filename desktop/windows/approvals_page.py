@@ -21,6 +21,10 @@ def open_approvals(controller):
     def current():
         return controller.backend is backend and controller.windows.get(key) is dialog.window and dialog.window.winfo_exists()
 
+    def clear_cards():
+        for child in cards.winfo_children():
+            child.destroy()
+
     def decide(req, decision):
         if busy[0] or not current():
             return
@@ -74,8 +78,7 @@ def open_approvals(controller):
         def show(payload):
             if not current() or latest[0] is not token:
                 return
-            for child in list(cards.winfo_children()):
-                child.destroy()
+            clear_cards()
             requests = [r for r in (payload.get("requests") or []) if isinstance(r, dict)]
             can_approve = payload.get("desktop_approve") is True
             enabled = payload.get("enabled") is True
@@ -122,7 +125,8 @@ def open_approvals(controller):
         def failed(exc):
             if not current() or latest[0] is not token:
                 return
-            if isinstance(exc, (ScopeError, SettingError)):
+            if isinstance(exc, ScopeError) or isinstance(exc, SettingError) and exc.status in (401, 403):
+                clear_cards()
                 status.configure(text="Desktop approvals are not enabled for this PC.", style="Error.TLabel")
             else:
                 status.configure(text="Couldn't load pending approvals.", style="Error.TLabel")

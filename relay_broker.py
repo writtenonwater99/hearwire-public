@@ -130,7 +130,15 @@ def event_line(root, origin, record):
     elif kind in ("PolicySpeech", "PolicyProgress"):
         targets = record.get("targets")
         payload = record.get("speech")
-        if ((not policy and (kind != "PolicyProgress" or selected != origin))
+        follow_origin = kind == "PolicySpeech" and record.get("follow_origin") is True
+        if follow_origin:
+            from ssh_spool import ordinary_reply
+
+            at = record.get("_spooled_at")
+            if (policy or not isinstance(payload, dict) or not ordinary_reply(payload)
+                    or type(at) not in (int, float) or not time.time() - 90 <= at <= time.time() + 30):
+                return
+        if ((not policy and not follow_origin and (kind != "PolicyProgress" or selected != origin))
                 or not isinstance(targets, list) or origin not in targets
                 or not isinstance(payload, dict) or not speech(payload)):
             return

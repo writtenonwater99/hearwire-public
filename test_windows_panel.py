@@ -227,7 +227,7 @@ def test_header_uses_the_static_silhouette_at_each_display_scale(tk_root):
 def test_playback_heading_shows_only_the_selected_laptops_actual_thread(tk_root, monkeypatch):
     from dataclasses import replace
     from tkinter import ttk
-    from desktop.windows import playback_meter
+    from desktop.windows import playback_meter, playback_motion
     from desktop.windows.theme import DARK, Theme
 
     # Rebuilding Home in a quiet interval must preserve the title on its first paint.
@@ -235,9 +235,14 @@ def test_playback_heading_shows_only_the_selected_laptops_actual_thread(tk_root,
     reader = Mock()
     reader.read.return_value = frame
     monkeypatch.setattr(playback_meter, "PlaybackReader", lambda _path: reader)
+    now = [100.]
+    monkeypatch.setattr(playback_motion, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(playback_motion, "_allows_motion", lambda: True)
     styles = Theme(tk_root, read=lambda: ("dark", DARK))
+    styles.set_dpi(96)
+    tk_root.geometry("408x560")
     home = ttk.Frame(tk_root)
-    home.pack()
+    home.pack(fill="both", expand=True)
     tray = SimpleNamespace(root=SimpleNamespace(theme=styles), popup=tk_root, last_spoken_frame=None,
                            controller=SimpleNamespace(smoke=False, device="pc", voice_names={"heart": "Heart"},
                                                       invoke_talk=Mock(), bind_tap=Mock(), portrait_unavailable=Mock(),
@@ -260,12 +265,11 @@ def test_playback_heading_shows_only_the_selected_laptops_actual_thread(tk_root,
         lights = heading.lights
         tk_root.deiconify()
         tk_root.update_idletasks()
-        lights.clock = lambda: 100.
         lights.refresh()
         heading.update(dict(model, playing=True))
         reader.read.return_value = None
         lights.refresh()
-        lights.clock = lambda: 101.
+        now[0] += 1.
         lights.refresh()
         assert heading.status.cget("text") == "Last spoken"
         assert heading.title.accessible_name == frame.title and heading.detail.accessible_name == "Codex · Heart"

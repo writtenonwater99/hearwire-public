@@ -14,6 +14,7 @@ import hub_store as store
 
 ALLOW, SCOPED, OWN, REFUSE = "allowed", "scoped", "own-origin", "refused"
 VOICE_SETTINGS = "voice-settings"
+PHONE_PAIRING = "phone-pairing"
 ORIGIN_CHECKS = {"path", "query", "body", "selection", "resource"}
 
 
@@ -73,7 +74,7 @@ ROUTES = (
     R("POST", "/v1/mute", "post_app", ALLOW),
     R("POST", "/v1/test", "post_app", REFUSE),
     R("GET", "/v1/devices/pair-phone", "get_app", ALLOW),
-    R("POST", "/v1/devices/pair-phone", "post_app", ALLOW),
+    R("POST", "/v1/devices/pair-phone", "post_app", PHONE_PAIRING),
     R("POST", rf"/v1/devices/{MACHINE}", "post_app", REFUSE),
     R("POST", "/v1/threads", "post_app", SCOPED, "body", 20000),
     R("POST", "/v1/threads/help", "post_app", SCOPED, "body", 20000),
@@ -140,6 +141,10 @@ def permits(handler, route, match, query):
         return False
     if route.desktop == ALLOW:
         return True
+    if route.desktop == PHONE_PAIRING:
+        from phone_pair import may_pair
+
+        return may_pair(handler.device)
     if route.desktop == VOICE_SETTINGS:
         return device_scope.voice_settings(handler.device)
     if route.desktop not in (SCOPED, OWN) or route.origin not in ORIGIN_CHECKS:

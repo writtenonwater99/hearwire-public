@@ -22,6 +22,8 @@ def test_hub_draft_exposes_uncertainty_without_changing_voice_policy(tmp_path, m
     handler.hub.stt = decoder
     handler.hub.verification.verify_pcm.return_value = "pass"
     handler.hub.auto_send_voice = True
+    handler.hub.voice_cooldown_seconds = 0
+    handler.hub.stt_voice_policy.side_effect = lambda: hub.Hub.stt_voice_policy(handler.hub)
     handler.skip_or_suggest.return_value = dict(verdict="send", risky=False, message="Check tests")
     handler.transcribe_clip.side_effect = lambda *a, **kw: hub.Handler.transcribe_clip(handler, *a, **kw)
     monkeypatch.setattr(hub, "_decode", lambda _: pcm)

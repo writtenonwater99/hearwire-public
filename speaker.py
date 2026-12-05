@@ -379,16 +379,20 @@ def cfg():
     return c
 
 
+_LOG_LOCK = threading.Lock()  # worker threads (win_tap, heartbeat) log too: one rotation at a time
+
+
 def log(msg):
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n"
     try:
-        if os.path.exists(LOG) and os.path.getsize(LOG) > 512_000:
-            with open(LOG, encoding="utf-8", errors="replace") as f:
-                tail = f.readlines()[-800:]
-            with open(LOG, "w", encoding="utf-8") as f:
-                f.writelines(tail)
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(line)
+        with _LOG_LOCK:
+            if os.path.exists(LOG) and os.path.getsize(LOG) > 512_000:
+                with open(LOG, encoding="utf-8", errors="replace") as f:
+                    tail = f.readlines()[-800:]
+                with open(LOG, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(line)
     except Exception:
         pass
     if sys.stdout and sys.stdout.isatty():
@@ -845,6 +849,11 @@ class Ducker:
                 "sessions": {str(key): float(volume) for key, volume in sessions.items()
                              if self._valid_volume(volume)}
             }
+            factor = entry.get("factor")
+            if type(factor) in (int, float) and 0.0 <= factor <= 1.0:
+                # The duck level this app was lowered to; a crash at a non-default Sound mix
+                # level must be recognised at that level, not at today's factor.
+                apps[str(app).lower()]["factor"] = float(factor)
             repaired = entry.get("repaired")
             if isinstance(repaired, list):
                 receipts = [key for key in repaired if isinstance(key, str)]
@@ -873,6 +882,7 @@ class Ducker:
         for app, entry in apps.items():
             serial[app] = {"normal": float(entry["normal"]),
                            "at": entry["at"],
+                           "factor": float(entry.get("factor", self.factor)),
                            "sessions": dict(entry.get("sessions", {}))}
             if entry.get("repaired"):
                 serial[app]["repaired"] = entry["repaired"]
@@ -936,8 +946,9 @@ class Ducker:
     def _entry_endpoints(entry):
         return {key.partition("|")[0] for key in entry["sessions"] if "|" in key}
 
-    def _at_ducked_level(self, current, normal):
-        return (abs(current - normal * self.factor) <= self.TOLERANCE
+    def _at_ducked_level(self, current, normal, factor=None):
+        factor = self.factor if factor is None else factor
+        return (abs(current - normal * factor) <= self.TOLERANCE
                 or abs(current - normal * self.NEAR_MUTE) <= self.TOLERANCE)
 
     def _remember_repair(self, entry, receipt):
@@ -1019,7 +1030,9 @@ class Ducker:
                 volume = session.SimpleAudioVolume
                 current = float(volume.GetMasterVolume())
                 needs_restore = (abs(current - target) > 0.000001 if force else
-                                 current < target - 0.000001 and self._at_ducked_level(current, target))
+                                 current < target - 0.000001 and self._at_ducked_level(
+                                     current, target,
+                                     entry.get("factor", self.factor) if entry is not None else None))
                 if needs_restore:
                     volume.SetMasterVolume(float(target), None)
                     changed.append((app, key, current, float(target)))
@@ -1105,7 +1118,8 @@ class Ducker:
             for session, key, current in sessions:
                 if stale is not None:
                     target = stale["sessions"].get(key, stale["normal"])
-                    if (key.partition("|")[0] in endpoints and self._at_ducked_level(current, target)
+                    if (key.partition("|")[0] in endpoints
+                            and self._at_ducked_level(current, target, stale.get("factor", self.factor))
                             and self._repair_key(session, key) not in stale.get("repaired", ())):
                         continue  # Leave an unresolved stale duck for repair.
                     normal = current
@@ -1128,6 +1142,7 @@ class Ducker:
                               "sessions": session_normals}
             apps[app] = {"normal": app_normal,
                          "at": stale["at"] if stale else time.time(),
+                         "factor": self.factor,
                          "sessions": {**(stale["sessions"] if stale else {}), **session_normals}}
             if stale and stale.get("repaired"):
                 ducked = {self._repair_key(session, key) for session, key, _ in sessions}
@@ -1163,6 +1178,23 @@ class Ducker:
                 f"to x{self.factor}: "
                 + ", ".join(f"{app}@{entry['normal']:.2f}"
                             for app, entry in self.held.items()))
+
+    def persist_held(self):
+        """Copy normals adopted mid-reply (win_tap sees the user raise a slider) into the
+        crash ledger, so a crash restores the new level rather than the one before it."""
+        if not self.held:
+            return True
+        apps, legacy = self._load_ledger()
+        changed = False
+        for app, entry in list(self.held.items()):
+            pending = apps.get(app)
+            if pending is None:
+                continue
+            for key, normal in dict(entry["sessions"]).items():
+                if key in pending["sessions"] and pending["sessions"][key] != normal:
+                    pending["sessions"][key] = float(normal)
+                    changed = True
+        return self._save_ledger(apps, legacy) if changed else True
 
     def release(self, *, all_endpoints=False):
         if getattr(self, "_muffler", None) is not None:
@@ -1545,6 +1577,7 @@ class Speaker:
 
     def _duck_hold(self):
         """Lower the background once: bgfx owns it while its filter is live, the ducker otherwise."""
+        self._muffle_mix = None
         mixes = getattr(self, "mix", None)
         cur_mix = None
         live = WINDOWS and not MACOS and audio_route.live()
@@ -1556,16 +1589,25 @@ class Speaker:
             self.duck.factor = max(0.0, min(1.0, factor))
         self.duck.hold()
         if WINDOWS and not MACOS and not live and cur_mix is not None and cur_mix.muffle > 0 and getattr(self.duck, "held", None):
-            try:
-                import win_tap
+            # Started by _start_muffle() only once our output stream is open: _open() may
+            # re-initialise PortAudio, which must never happen under a live win_tap stream.
+            self._muffle_mix = cur_mix
 
-                if win_tap.supported(self.c):
-                    if getattr(self.duck, "_muffler", None) is None:
-                        self.duck._muffler = win_tap.WinTapMuffler(HERE, log)
-                    out_idx = self._pinned_out(refresh=False)
-                    self.duck._muffler.start(self.duck, cur_mix, self.c, out_device=out_idx)
-            except Exception as exc:
-                log(f"win_tap: start failed {exc!r}; continuing with plain duck")
+    def _start_muffle(self):
+        """Start the driverless Windows muffle for the mix recorded by _duck_hold(), after _open()."""
+        cur_mix = getattr(self, "_muffle_mix", None)
+        if cur_mix is None or not getattr(self.duck, "held", None):
+            return
+        try:
+            import win_tap
+
+            if win_tap.supported(self.c):
+                if getattr(self.duck, "_muffler", None) is None:
+                    self.duck._muffler = win_tap.WinTapMuffler(HERE, log)
+                out_idx = self._pinned_out(refresh=False)
+                self.duck._muffler.start(self.duck, cur_mix, self.c, out_device=out_idx)
+        except Exception as exc:
+            log(f"win_tap: start failed {exc!r}; continuing with plain duck")
 
     def _voice_level(self, a):
         """Bella's volume from the sound mix, ramped across the chunk when it changes."""
@@ -1648,6 +1690,15 @@ class Speaker:
     def _reinit_portaudio(self):
         """PortAudio pins its device list at initialisation; re-initialising picks up
         the current Windows default output. Only call with no stream open."""
+        duck = getattr(self, "duck", None)
+        muffler = getattr(duck, "_muffler", None)
+        if muffler is not None:
+            # The win_tap worker owns a PortAudio stream of its own: stop it (back to plain
+            # duck) before PortAudio is torn down under it.
+            try:
+                muffler.abandon(duck)
+            except Exception as e:
+                log(f"win_tap: abandon failed {e!r}")
         try:
             self.sd._terminate()
         except Exception as e:
@@ -2375,6 +2426,7 @@ class Speaker:
                 raise
             except Exception as e:
                 raise AudioDown(e)
+            self._start_muffle()
             stamps = st.setdefault("stamps", {})
             stamps.setdefault("output_opened", time.time())
             if desktop_policy.progress_obsolete(SPOOL, job):
@@ -2823,6 +2875,9 @@ class Speaker:
     def shutdown(self):
         try:
             self.duck.release(all_endpoints=True)
+            muffler = getattr(self.duck, "_muffler", None)
+            if muffler is not None:
+                muffler.close_watchdog()  # volumes are restored: the crash watchdog has nothing left to guard
             self._close()
             os.remove(PIDFILE)
         except Exception:
@@ -2832,6 +2887,29 @@ class Speaker:
 
 
 # ------------------------------------------------------------------ cli
+
+def _is_speaker_process(pid):
+    """True only when `pid` is a live `speaker.py run` process (never SIGTERM a recycled PID)."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    argv = None
+    try:
+        import psutil
+
+        argv = psutil.Process(pid).cmdline()
+    except ImportError:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            return False
+    except Exception:
+        return False
+    if not argv:
+        return False
+    names = [os.path.basename(a).lower() for a in argv]
+    return "speaker.py" in names and "run" in names
+
 
 def status():
     try:
@@ -2975,8 +3053,16 @@ def main(argv):
         try:
             with open(PIDFILE) as f:
                 pid = int(f.read().strip())
-            os.kill(pid, signal.SIGTERM)
-            print("killed (was not responding)", pid)
+            if not _is_speaker_process(pid):
+                # A stale pidfile can name a recycled PID that now belongs to anything else.
+                print("not running (stale pid file for", pid, ")")
+                try:
+                    os.remove(PIDFILE)
+                except OSError:
+                    pass
+            else:
+                os.kill(pid, signal.SIGTERM)
+                print("killed (was not responding)", pid)
         except Exception as e:
             print("not running?", e)
         try:

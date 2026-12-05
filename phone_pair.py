@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 from urllib.parse import urlencode, urlsplit
 
@@ -24,6 +25,7 @@ DEFAULT_HUB_PORT = 3790
 MAX_MINTS_PER_MINUTE = 8
 
 _MINT_TIMES = deque()
+_MINT_LOCK = Lock()
 _TS_DNS_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,240}\.ts\.net$", re.I)
 _TS_URL_RE = re.compile(r"https://login\.tailscale\.com/[^\s\"'<>]+")
 
@@ -351,6 +353,13 @@ def ipaddress_is_loopback(host):
     return ipaddress.ip_address(host).is_loopback
 
 
+def may_pair(device):
+    from device_scope import settings
+
+    devices = settings().get("desktop_phone_pairing")
+    return isinstance(devices, list) and device in devices
+
+
 def _desktop_authorized(handler):
     import device_scope
 
@@ -374,7 +383,7 @@ def handle_get(handler):
 
 def handle_post(handler):
     allowed, local_owner = _desktop_authorized(handler)
-    if not allowed:
+    if not allowed or not may_pair(handler.device):
         return handler.reply({"error": "forbidden", "code": "forbidden"}, 403)
     try:
         obj = handler.body(4096) if int(handler.headers.get("Content-Length") or "0") > 0 else {}
@@ -404,12 +413,6 @@ def handle_post(handler):
     if action != "mint":
         return handler.reply({"error": "unknown action", "code": "invalid_input"}, 400)
 
-    now = time.monotonic()
-    while _MINT_TIMES and _MINT_TIMES[0] <= now - 60:
-        _MINT_TIMES.popleft()
-    if len(_MINT_TIMES) >= MAX_MINTS_PER_MINUTE:
-        return handler.reply({"error": "Too many pairing codes requested. Wait a moment and try again.", "code": "rate_limited"}, 429)
-
     status = phone_pairing_status(local_owner=local_owner)
     if not status.get("ready"):
         return handler.reply(status, 200)
@@ -417,6 +420,15 @@ def handle_post(handler):
     name = obj.get("name") if isinstance(obj.get("name"), str) else "iPhone"
     form = obj.get("form") if obj.get("form") in ("phone", "tablet") else "phone"
     replace = obj.get("replace") is not False
+    with _MINT_LOCK:
+        now = time.monotonic()
+        while _MINT_TIMES and _MINT_TIMES[0] <= now - 60:
+            _MINT_TIMES.popleft()
+        reserved = len(_MINT_TIMES) < MAX_MINTS_PER_MINUTE
+        if reserved:
+            _MINT_TIMES.append(now)
+    if not reserved:
+        return handler.reply({"error": "Too many pairing codes requested. Wait a moment and try again.", "code": "rate_limited"}, 429)
     try:
         with handler.hub.lock:
             result = mint_phone_pairing(
@@ -440,7 +452,6 @@ def handle_post(handler):
                     }
                 ),
             )
-        _MINT_TIMES.append(now)
         return handler.reply(result, 200)
     except ValueError as exc:
         return handler.reply({"error": str(exc), "code": "invalid_input"}, 400)

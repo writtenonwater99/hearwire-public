@@ -4,18 +4,37 @@ import time
 import uuid
 from tkinter import BooleanVar, StringVar, ttk
 
+from hub_store import NATIVE_THREAD
+
 from . import threads
 from .backend import BackendError, ScopeError
+from .presentation import plain
 from .thread_pages import _apply_icon, _entry_hint, scrollable_list, thread_card
 
 
 def _reason(row):
-    """A short, human reason one inbox row needs attention, or ``""``."""
+    """Human-readable status, including the older hub's phase labels."""
+    status_text = plain(row.get("status_text"), 100)
+    if status_text:
+        return status_text
+    request = row.get("pending_request")
+    kind = request.get("kind") if isinstance(request, dict) else None
+    if kind == "approval":
+        return "Needs approval"
+    if kind == "user_input":
+        return "Needs your input"
+    key = row.get("status_detail")
+    detail = {
+        "needs_approval": "Needs approval", "needs_input": "Needs your input",
+        "waiting": "Waiting on helpers", "working": "In progress", "limited": "Limited",
+        "failed": "Failed", "stopped": "Stopped", "done": "Done", "ready": "Ready",
+    }.get(key) if isinstance(key, str) else None
+    if detail:
+        return detail
     if row.get("status") == "new_reply":
         return "New reply"
-    phase = row.get("phase")
     return {"needs": "Needs reply", "working": "In progress", "idle": "Idle",
-            "finished": "Done"}.get(phase, "")
+            "finished": "Done"}.get(row.get("phase"), "")
 
 
 def _return_invokes(button):
@@ -341,10 +360,11 @@ def open_attention(controller, *, snoozed=False):
     dialog.theme.rule(dialog.body, pady=(0, dialog.px(6)))
     _list_host, _list_view, results = scrollable_list(dialog, dialog.body)
     row_holders = {}
-    latest = None
+    loading = refresh_queued = False
+    snooze_timer = None
 
-    def open_row(row, button):
-        detail = controller.open_thread(row["origin"], row["thread"], session=row)
+    def open_row(row, button, *, back_to=None):
+        detail = controller.open_thread(row["origin"], row["thread"], session=row, back_to=back_to)
         detail.opener = button
 
     def run_inbox_op(fn, ok_note):
@@ -354,7 +374,7 @@ def open_attention(controller, *, snoozed=False):
         def ok(_res):
             if controller.windows.get(key) is dialog.window:
                 status.configure(text=ok_note, style="Muted.TLabel")
-                refresh()
+                controller.refresh_open_inbox()
 
         def err(exc):
             if controller.windows.get(key) is dialog.window:
@@ -373,10 +393,18 @@ def open_attention(controller, *, snoozed=False):
                 lambda: run_inbox_op(lambda: backend.inbox_pin(origin, tid, not pinned),
                                      "Unpinned." if pinned else "Pinned."),
             ))
+        child = row.get("child_request")
+        child_id = child.get("child_id") if isinstance(child, dict) else None
+        if isinstance(child_id, str) and NATIVE_THREAD.fullmatch(child_id):
+            child_session = {"origin": origin, "thread": child_id, "title": child.get("child_title")}
+            entries.insert(0, ("Open helper’s thread",
+                               lambda: open_row(child_session, btn, back_to=(origin, tid, row, None))))
         if hasattr(backend, "inbox_settle"):
+            settled = row.get("settled") is True
             entries.append((
-                "Settle",
-                lambda: run_inbox_op(lambda: backend.inbox_settle(origin, tid, True), "Settled."),
+                "Unsettle" if settled else "Settle",
+                lambda: run_inbox_op(lambda: backend.inbox_settle(origin, tid, not settled),
+                                     "Unsettled." if settled else "Settled."),
             ))
         if hasattr(backend, "inbox_snooze"):
             entries.append((
@@ -392,18 +420,61 @@ def open_attention(controller, *, snoozed=False):
         if entries:
             controller.tray.dropdown(btn, entries)
 
-    def refresh():
-        nonlocal latest
-        request = latest = object()
+    def current():
+        return controller.backend is backend and controller.windows.get(key) is dialog.window
 
-        def current():
-            return (latest is request and controller.backend is backend
-                    and controller.windows.get(key) is dialog.window)
+    def cancel_expiry():
+        nonlocal snooze_timer
+        if snooze_timer is not None:
+            dialog.window.after_cancel(snooze_timer)
+            snooze_timer = None
+
+    def schedule_expiry(rows, requested_at):
+        nonlocal snooze_timer
+        cancel_expiry()
+        expiry = min((until for row in rows if type(until := row.get("snoozed_until")) in (int, float)
+                      and requested_at < until < float("inf")), default=None)
+        if expiry is not None:
+            def expired():
+                nonlocal snooze_timer
+                snooze_timer = None
+                refresh()
+
+            seconds = max(.05, min(86400, expiry - time.time()))
+            snooze_timer = dialog.window.after(round(seconds * 1000), expired)
+
+    def refresh():
+        nonlocal loading, refresh_queued
+        if not current():
+            return
+        if loading:
+            refresh_queued = True
+            return
+        loading = True
+        requested_at = time.time()
+
+        def load():
+            rows, issues = backend.attention_threads(snoozed=snoozed)
+            if snoozed:
+                return rows, issues, rows
+            try:
+                snoozes, _ = backend.attention_threads(snoozed=True)
+            except BackendError:
+                snoozes = []
+            return rows, issues, snoozes
+
+        def finish():
+            nonlocal loading, refresh_queued
+            loading = False
+            if refresh_queued:
+                refresh_queued = False
+                refresh()
 
         def show(reply):
             if not current():
                 return
-            rows, issues = reply
+            rows, issues, snoozes = reply
+            schedule_expiry(snoozes, requested_at)
             # Delegated/subagent threads stay in Threads but never ask for the owner here
             # (Mac Build 41 parity); approvals from them leave the badge as well.
             note = getattr(controller, "note_attention_rows", None)
@@ -450,23 +521,25 @@ def open_attention(controller, *, snoozed=False):
                 message = "No snoozed threads." if snoozed else "No threads need attention."
                 style = "Muted.TLabel"
             status.configure(text=message, style=style)
+            finish()
 
         def failed(exc):
             if not current():
                 return
             if isinstance(exc, ScopeError):
+                cancel_expiry()
                 for holder, _c, _m in row_holders.values():
                     holder.destroy()
                 row_holders.clear()
                 status.configure(text="This PC does not have access to this inbox.", style="Error.TLabel")
             else:
                 status.configure(text="Couldn’t refresh the inbox.", style="Error.TLabel")
+            finish()
 
         if backend is None:
             failed(None)
             return
-        controller.submit(controller.readers, lambda: backend.attention_threads(snoozed=snoozed),
-                          show, failed, show_scope_notice=False)
+        controller.submit(controller.readers, load, show, failed, show_scope_notice=False)
 
     results.columnconfigure(0, weight=1)
     actions = [("Refresh", refresh)]
@@ -499,5 +572,8 @@ def open_attention(controller, *, snoozed=False):
 
     sync_approvals_badge()
     dialog.window.refresh_approvals = sync_approvals_badge
+    dialog.window.refresh_inbox = refresh
+    dialog.window.bind("<Destroy>", lambda event: cancel_expiry() if event.widget is dialog.window else None,
+                       add="+")
     refresh()
     return dialog.window

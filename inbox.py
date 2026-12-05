@@ -1,6 +1,6 @@
 """Bounded thread snapshots and durable inbox preferences on the hub."""
 
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
 import hashlib
 import json
@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from weakref import WeakValueDictionary
 
 import hub_store as store
 
@@ -142,13 +143,13 @@ def rolled_up_requests(records):
     or side-chat chain. A plain subagent question is answered by the coordinator, so it never
     rolls up. A side chat asks its user directly, so its questions flag its parent as well.
     Provider-native subagents ask on their parent and are skipped. Returns
-    {parent key: dict(kind, child_id, child_title, count, user_only, at)}."""
+    {parent key: dict(kind, child_id, child_title, revision, count, user_only, at)}."""
     found = {}
 
     def flag(key, kind, child, user_only):
         current = found.get(key)
         entry = dict(kind=kind, child_id=child["thread"], child_title=child["title"] or child["project"],
-                     user_only=user_only, at=child["pending_request"]["at"] or child["at"])
+                     revision=child["revision"], user_only=user_only, at=child["pending_request"]["at"] or child["at"])
         if current is None:
             found[key] = dict(entry, count=1)
             return
@@ -352,6 +353,7 @@ class Inbox:
     def __init__(self, root, machine, clock=time.time):
         self.root, self.machine, self.clock = root, machine, clock
         self.lock = threading.RLock()
+        self.organization_locks = WeakValueDictionary()
         self.next_scan = 0
         self.last_probe = 0
         self.scanned = {}   # origin: registry signature the last scan saw, readable or not
@@ -366,6 +368,13 @@ class Inbox:
         self.rollups = {}   # parent key: rolled-up helper request (rolled_up_requests)
         self.announced = {}   # key: thread_announcement memory; first sight is a silent baseline
         self.preferences = root / "thread-inbox.json"
+
+    def organization_lock(self, key):
+        with self.lock:
+            lock = self.organization_locks.get(key)
+            if lock is None:
+                lock = self.organization_locks[key] = threading.Lock()
+            return lock
 
     # A registry republished between full scans is read on the next hub tick (at most
     # 0.35 s idle) instead of waiting out the one-second scan: the live ledger measured
@@ -458,8 +467,9 @@ class Inbox:
             transitions.extend(self.helper_transitions(rollups, physical, baseline, now))
             self.rollups = rollups
             spoken = self.announce(physical, rollups, now)
+            prefs = self.preferences_by_thread()
+            self.remember_wakes(combined, prefs, rollups, now)
             if transitions:
-                prefs = self.preferences_by_thread()
                 # A snoozed thread stays quiet unless it raised its hand (approval, new question,
                 # helper request or fresh failure); then the transition is spoken at once.
                 transitions = [(event, self.enrich(row, physical[thread_key(row)], rollups, spoken, now))
@@ -486,11 +496,17 @@ class Inbox:
             ended = phase == "idle" and before and before["phase"] in ("working", "needs")
             if (phase not in ("needs", "finished") and not ended) or not -30 <= now - row["at"] <= 120:
                 continue
-            if before and before["phase"] == phase and (phase == "needs" or before["revision"] == row["revision"]):
-                continue
+            if before and before["phase"] == phase and before["revision"] == row["revision"]:
+                if phase != "needs" or self.request_kind(before) == self.request_kind(row):
+                    continue
             changes.append(("finished" if ended else phase, {name: row[name] for name in
                             ("origin", "thread", "title", "project", "agent", "at", "revision", "phase")}))
         return changes
+
+    @staticmethod
+    def request_kind(record):
+        request = own_request(record)
+        return request["kind"] if request else None
 
     def helper_transitions(self, rollups, rows, baseline, now):
         """A hidden helper raising its hand is news on its parent; first sight is a silent baseline."""
@@ -498,8 +514,9 @@ class Inbox:
         for key, entry in rollups.items():
             parent = rows.get(key)
             before = self.rollups.get(key)
-            if (not parent or key[0] not in baseline or own_request(parent)
-                    or (before and (before["kind"], before["child_id"]) == (entry["kind"], entry["child_id"]))):
+            if not parent or key[0] not in baseline or own_request(parent):
+                continue
+            if before and all(before[field] == entry[field] for field in ("kind", "child_id", "revision")):
                 continue
             if not -30 <= now - entry["at"] <= 120:
                 continue
@@ -514,7 +531,10 @@ class Inbox:
         spoken = {}
         memory = {}
         for key, record in rows.items():
-            snapshot = activity_snapshot(record, status_detail(record, rollups.get(key)))
+            child = rollups.get(key)
+            snapshot = activity_snapshot(record, status_detail(record, child))
+            if child and not own_request(record):
+                snapshot["request_id"] = child["revision"]
             memory[key], text = thread_announcement.next_thread_announcement(self.announced.get(key), snapshot)
             if text:
                 spoken[key] = text
@@ -556,7 +576,12 @@ class Inbox:
             preferences = self.preferences_by_thread()
             rows = []
             now = self.clock()
-            for key, record in self.records.items():
+            origin = filters.get("origin")
+            candidates = {key: row for key, row in self.records.items() if origin is None or key[0] == origin}
+            helpers = Counter((key[0], row["parent"]) for key, row in candidates.items()
+                              if row["parent"] and row.get("lineage") in LINEAGES
+                              and row["phase"] in ("working", "needs"))
+            for key, record in candidates.items():
                 prefs = preferences.get(key, {})
                 if prefs.get("archived") is True and record.get("t3"):
                     continue
@@ -588,7 +613,7 @@ class Inbox:
                            needs_you=detail in ("needs_approval", "needs_input"),
                            limit_reset_at=record.get("limit_reset_at") if detail == "limited" else None,
                            blocked_on_wait=record.get("blocked_on_wait") is True,
-                           helpers_count=self._helpers(key),
+                           helpers_count=helpers[key],
                            can_message=not record.get("native_subagent"),
                            machine=device_info.get("name") or key[0],
                            online=True if key[0] == self.machine else device_info.get("online"),
@@ -625,22 +650,48 @@ class Inbox:
             return bridge[0]
         return record.get("pinned", False)
 
-    def _helpers(self, key):
-        """Live hidden helpers (subagents, side chats, workflow steps) working under this thread."""
-        return sum(1 for (origin, _), row in self.records.items()
-                   if origin == key[0] and row["parent"] == key[1] and row.get("lineage") in LINEAGES
-                   and row["phase"] in ("working", "needs"))
+    def remember_wakes(self, records, prefs, rollups, now):
+        changed = False
+        for key, record in records.items():
+            pref = prefs.get(key, {})
+            state = self.snooze_state(record, pref, now, rollups.get(key))
+            if state["woke_at"] is None:
+                continue
+            instance = [state["snoozed_until"], state["snoozed_at"]]
+            if pref.get("woke_snooze") == instance and pref.get("woke_at") == state["woke_at"]:
+                continue
+            current = prefs.pop(key, dict(origin=key[0], thread=key[1], seen={}))
+            current.update(woke_snooze=instance, woke_at=state["woke_at"], updated=now)
+            prefs[key] = current
+            changed = True
+        if changed:
+            self.write_preferences(prefs)
 
     @classmethod
     def snooze_state(cls, record, prefs, now, child=None):
         """T3 effectiveSnoozed: a snooze holds until its time unless the thread raised its hand."""
-        until = cls._snoozed_until(record, prefs, now)
-        local_at = prefs.get("snoozed_at")
-        stamps = [at for at in (record.get("snoozed_at"), local_at) if timestamp(at)]
-        snoozed_at = max(stamps) if stamps else None
-        woke = raised_hand_at(record, child, snoozed_at) if until is not None else None
-        return dict(snoozed_until=until, snoozed_at=snoozed_at if until is not None else None,
-                    effective_snoozed=until is not None and woke is None, woke_at=woke)
+        until, snoozed_at = cls._snooze_instance(record, prefs, now)
+        woke = None
+        if until is not None:
+            remembered = prefs.get("woke_at")
+            instance = prefs.get("woke_snooze")
+            if timestamp(remembered) and (instance == [until, snoozed_at]
+                                          or cls._confirmed_snooze(instance, until, snoozed_at, prefs)):
+                woke = remembered
+            else:
+                woke = raised_hand_at(record, child, snoozed_at)
+        return dict(snoozed_until=until, snoozed_at=snoozed_at, effective_snoozed=until is not None and woke is None,
+                    woke_at=woke)
+
+    @staticmethod
+    def _confirmed_snooze(instance, until, snoozed_at, prefs):
+        # T3 applies the same deadline rounded to milliseconds and supplies its own start time.
+        bridge = prefs.get("snoozed_bridge")
+        start = prefs.get("snoozed_at")
+        return (isinstance(bridge, list) and len(bridge) == 2 and timestamp(bridge[0])
+                and timestamp(bridge[1]) and timestamp(start) and timestamp(snoozed_at)
+                and instance == [bridge[0], start] and 0 <= bridge[0] - until < 0.001
+                and start <= snoozed_at <= bridge[1])
 
     @classmethod
     def snooze(cls, record, prefs, now, child=None):
@@ -649,17 +700,25 @@ class Inbox:
         return state["snoozed_until"] if state["effective_snoozed"] else None
 
     @staticmethod
-    def _snoozed_until(record, prefs, now):
+    def _snooze_instance(record, prefs, now):
         local = prefs.get("snoozed_until")
         bridge = prefs.get("snoozed_bridge")
         has_bridge = (isinstance(bridge, (list, tuple)) and len(bridge) == 2
                       and (bridge[0] is None or timestamp(bridge[0]))
                       and timestamp(bridge[1]) and now < bridge[1])
         if has_bridge and bridge[0] is None:
-            return None
-        bridged = bridge[0] if has_bridge and timestamp(bridge[0]) else 0
-        until = max(record["snoozed_until"] or 0, local if timestamp(local) else 0, bridged)
-        return until if until > now else None
+            return None, None
+        local_at = prefs.get("snoozed_at")
+        native_at = record.get("snoozed_at")
+        native = record["snoozed_until"] or 0
+        local = max(local if timestamp(local) else 0, bridge[0] if has_bridge else 0)
+        until = max(native, local)
+        if until <= now:
+            return None, None
+        if native == local:
+            return until, max((at for at in (native_at, local_at) if timestamp(at)), default=None)
+        at = local_at if local > native else native_at
+        return until, at if timestamp(at) else None
 
     def find(self, origin, thread):
         with self.lock:
@@ -820,9 +879,15 @@ class Inbox:
                 current["seen"].pop(device, None)
                 current["seen"][device] = revision
                 current["seen"] = dict(list(current["seen"].items())[-READERS_MAX:])
+            if "snoozed_until" in changes or "snoozed_bridge" in changes:
+                current.pop("woke_snooze", None)
+                current.pop("woke_at", None)
             current.update(changes, updated=self.clock())
             annotations[key] = current
-            store.write(self.preferences, json.dumps(list(annotations.values())[-PREFERENCES_MAX:]))
+            self.write_preferences(annotations)
+
+    def write_preferences(self, annotations):
+        store.write(self.preferences, json.dumps(list(annotations.values())[-PREFERENCES_MAX:]))
 
     def remember_clip(self, line):
         if not line.get("audio"):

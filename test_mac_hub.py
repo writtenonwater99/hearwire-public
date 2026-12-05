@@ -321,20 +321,40 @@ def test_mac_hub_keeps_foreign_loaded_job_on_uninstall(launchd, capsys):
 @pytest.mark.parametrize('form', ['phone', 'tablet'])
 @pytest.mark.parametrize('url', [None, 'http://[::1]:3790', 'https://localhost:8443'])
 def test_mac_hub_pairing_checks_reachable_https_before_issuing_credentials(tmp_path, monkeypatch, form, url):
+    import phone_pair
+
     monkeypatch.setattr(sys, 'platform', 'darwin')
     monkeypatch.setattr(hub, 'os', SimpleNamespace(name='posix'))
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
     routing = SimpleNamespace(error='', host='', directory='hub', device='fixture-desktop',
                               settings=dict(hub_serve=True, hub_local_speaker=True, hub_url=url))
+    # pairing reads this machine's saved settings; serve the fixture's instead of the checkout's
+    monkeypatch.setattr(phone_pair, '_load_local_settings', lambda: routing.settings)
+    monkeypatch.setattr(phone_pair, 'find_tailscale_cli', lambda: None)
+    monkeypatch.setattr(phone_pair, 'enable_tailscale_https',
+                        lambda *a, **k: pytest.fail('must not change Tailscale without a reachable plan'))
     args = SimpleNamespace(cmd='hub', action='pair', form=form)
-    with pytest.raises(ValueError, match='reachable HTTPS address'):
+    tty = [True]
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty[0])
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: tty[0])
+    # A private terminal but no reachable HTTPS address (missing, loopback http or localhost):
+    # refuse before any credential exists.
+    with pytest.raises(ValueError, match='Tailscale|HTTPS'):
         hub.cli(args, routing)
     assert not (tmp_path / 'hub').exists()
+    # A reachable HTTPS address, but output redirected: still nothing issued.
     routing.settings['hub_url'] = ORIGIN
-    monkeypatch.setattr(sys.stdout, 'isatty', lambda: False)
+    tty[0] = False
     with pytest.raises(ValueError, match='private terminal'):
         hub.cli(args, routing)
     assert not (tmp_path / 'hub').exists()
+    # Both checks pass: the HTTPS address is accepted and the pairing is issued for it.
+    tty[0] = True
+    minted = []
+    monkeypatch.setattr(phone_pair, 'mint_phone_pairing', lambda root, **kw: minted.append((root, kw)) or dict(
+        name=kw['name'], link='hearwire://pair?fixture'))
+    assert hub.cli(args, routing) == 0
+    assert [(root, kw['hub_url'], kw['form']) for root, kw in minted] == [(tmp_path / 'hub', ORIGIN, form)]
 
 
 @pytest.mark.parametrize('scenario', ['healthy', 'busy', 'no renderer', 'funnel', 'wrong address', 'unpublished', 'no address'])

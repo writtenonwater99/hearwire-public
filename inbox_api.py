@@ -14,15 +14,6 @@ FLAGS = ("pinned", "settled", "snoozed", "needs_you")
 DETAILS = ("needs_approval", "needs_input", "waiting", "working", "limited", "failed", "stopped", "done", "ready")
 
 
-def owns(path):
-    return path == PREFIX or path.startswith(PREFIX + "/")
-
-
-def private_request(target):
-    # BaseHTTPRequestHandler normally logs the full URL, including private query values.
-    return owns(target.split("?", 1)[0])
-
-
 def error(handler, status, message, code):
     return handler.reply(dict(error=message, code=code), status)
 
@@ -144,6 +135,17 @@ def post(handler, path, obj):
             return error(handler, 409, "thread has a newer revision", "revision_changed")
         inbox.annotate(pair, seen=(handler.device, revision))
         return handler.reply(dict(ok=True))
+    with inbox.organization_lock(pair):
+        target = inbox.find(*pair)
+        if not target:
+            return error(handler, 404, "unknown thread", "not_found")
+        return organize(handler, action, obj, target, pair)
+
+
+def organize(handler, action, obj, target, pair):
+    inbox = handler.hub.inbox
+    origin, thread = pair
+    revision = target["revision"]
     native = False
     allowed = False
     if target["t3"]:
@@ -181,6 +183,7 @@ def post(handler, path, obj):
         if not timestamp(until) or not now < until <= now + 30 * 86400:
             raise ValueError("expected a snooze time within 30 days")
         changes["snoozed_until"] = until
+        changes["snoozed_bridge"] = None
         changes["snoozed_at"] = now   # only a question asked after this wakes the thread early
     applied = False
     cmd = ("settle" if settled_flag else "unsettle") if action == "settle" else action

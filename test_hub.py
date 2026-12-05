@@ -49,11 +49,13 @@ def api(legacy_hub, tmp_path):
         threads = [threading.Thread(target=f, daemon=True) for f in (service.run, server.serve_forever)]
         for thread in threads:
             thread.start()
-        def request(method, route, data=None, token="secret", content_type=None):
+        def request(method, route, data=None, token="secret", content_type=None, extra_headers=None):
             conn = HTTPConnection(*server.server_address, timeout=WAIT_TIMEOUT)
             headers = {"Authorization": "Bearer " + token} if token else {}
             if content_type:
                 headers["Content-Type"] = content_type
+            if extra_headers:
+                headers.update(extra_headers)
             body = data if isinstance(data, bytes) else json.dumps(data) if data is not None else None
             conn.request(method, route, body, headers)
             return conn.getresponse()
@@ -1084,3 +1086,138 @@ def test_hub_reuses_turbo_and_returns_decoder_language(tmp_path, monkeypatch):
         assert service.transcribe(tmp_path / "fixture", language=requested) == ("ok", expected)
     # both models stay loaded: the multilingual pack once, small.en once
     assert loads == ["zh", "en"] and decodes == ["en", "ja", "en", "es"]
+
+
+def test_follow_origin_reaches_restricted_ssh_without_playing_on_selected_speaker(tmp_path):
+    import relay_broker
+    import relay_writes
+
+    service = hub.Hub(tmp_path, machine="hub")
+    with store.locked(tmp_path):
+        for device in ("source", "selected", "listener"):
+            store.register(tmp_path, device, device, "linux", "desktop", "ssh")
+    (tmp_path / ".bound-hub-v1").touch()
+    followers = tmp_path / "bound-followers-v1"
+    followers.mkdir()
+    for device in ("selected", "listener"):
+        (followers / device).touch()
+    store.change(tmp_path, "switch", "selected")
+    service.note_reply_route("source", "t", "listener")
+    event = dict(hook_event_name="Stop", session_id="t", _thread="t", last_assistant_message="Done.")
+    result = relay_writes.dispatch(tmp_path, "source", "forward", dict(session=None, event=event))
+    assert result["handled"] is True
+    deferred = json.loads((tmp_path / "events.jsonl").read_bytes().splitlines()[-1])
+    assert deferred["hook_event_name"] == relay_writes.FOLLOW_REPLY
+    assert relay_broker.event_line(tmp_path, "selected", deferred) is None
+    assert relay_broker.event_line(tmp_path, "listener", deferred) is None
+    service.accept(deferred)
+    addressed = json.loads((tmp_path / "events.jsonl").read_bytes().splitlines()[-1])
+    assert relay_broker.event_line(tmp_path, "selected", addressed) is None
+    wire = relay_broker.event_line(tmp_path, "listener", addressed)
+    script, payload = remote_relay.decide(wire, time.time(), me="listener")
+    assert script is not None and payload["last_assistant_message"] == "Done."
+
+
+def test_failed_local_adapter_returns_sanitized_failure_and_worker_continues(tmp_path, monkeypatch):
+    import relay_client
+
+    service = hub.Hub(tmp_path, machine="hub")
+    broken, good = "a" * 32, "b" * 32
+    replies = tmp_path / "replies"
+    store.make_directory(replies)
+
+    def handle(record, machine):
+        if record["id"] == broken:
+            raise TypeError("private adapter payload")
+        return dict(id=record["id"], kind="reply", status="ok")
+
+    monkeypatch.setattr(hub.talkback, "handle", handle)
+    monkeypatch.setattr(relay_client, "enabled", lambda: False)
+    service.deliver_local(json.dumps(dict(id=key, kind="read", to="hub")) for key in (broken, good))
+    assert json.loads((replies / (broken + ".json")).read_bytes()) == dict(
+        id=broken, kind="reply", status="failed", detail="Local delivery failed")
+    assert json.loads((replies / (good + ".json")).read_bytes())["status"] == "ok"
+
+
+def test_subscribe_cleans_up_after_storage_failure(tmp_path, monkeypatch):
+    service = hub.Hub(tmp_path)
+    def broken_snapshot(*_):
+        raise OSError("disk busy")
+
+    monkeypatch.setattr(service, "snapshot", broken_snapshot)
+    with pytest.raises(OSError), service.subscribe("desktop", control_only=True):
+        pytest.fail("subscription should fail during setup")
+    assert not service.clients and not service.control_clients
+
+
+def test_tick_keeps_last_state_and_retries_storage(tmp_path, monkeypatch, capsys):
+    service = hub.Hub(tmp_path)
+    prior = service.last_state
+    changed = service.changed
+    sweeps = []
+    inbox_states = []
+
+    def broken():
+        raise OSError("state disk busy")
+
+    def sweep(*_):
+        sweeps.append(time.monotonic())
+        if len(sweeps) < 3:
+            raise OSError("retention disk busy")
+
+    monkeypatch.setattr(service, "changed", broken)
+    monkeypatch.setattr(hub.hub_retention, "sweep", sweep)
+    monkeypatch.setattr(service.inbox, "tick", lambda _emit, devices: inbox_states.append(devices))
+    service.tick()
+    service.tick()
+    assert service.last_state is prior
+    assert inbox_states == [prior["devices"]] * 2
+    assert capsys.readouterr().err.count("disk busy") == 2
+    monkeypatch.setattr(service, "changed", changed)
+    service.tick()
+    assert service.last_state is not prior
+    assert len(sweeps) == 3 and service.next_prune > sweeps[-1]
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+def test_approval_body_too_large_with_or_without_receipt(api, monkeypatch, receipt):
+    monkeypatch.setattr(hub.approval_api.approvals, "settings", lambda _: {"phone_approvals": True})
+    headers = {"Idempotency-Key": "a" * 32} if receipt else {}
+    response = api("POST", "/v1/approvals/" + "b" * 32 + "/answer", b"x" * 1025,
+                   content_type="application/json", extra_headers=headers)
+    assert json_reply(response, 413)["code"] == "body_too_large"
+
+
+def test_cli_read_rejects_malformed_thread_object(monkeypatch):
+    from types import SimpleNamespace
+
+    import t3_adapter
+
+    monkeypatch.setattr(t3_adapter, "command", lambda: ["t3"])
+    monkeypatch.setattr(t3_adapter, "run_cli",
+                        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout=b'{"thread": ["bad"]}'))
+    assert t3_adapter.read("thread", 1, str) == (False, "T3 returned an invalid thread")
+
+
+def test_relay_reply_lookup_skips_invalid_spool_lines(tmp_path):
+    import relay_writes
+
+    store.initialize(tmp_path)
+    now = time.time()
+    key = "a" * 32
+    request = dict(kind="read", id=key, to="laptop", thread="t", at=now - 1)
+    valid = (json.dumps(request) + "\n").encode()
+    (tmp_path / "inbox.jsonl").write_bytes(valid + b'{"broken":\n[]\n\xff\n')
+    found, _ = relay_writes._request(tmp_path, "laptop", "reply", key, now)
+    assert found == request
+
+
+def test_spool_append_invalidates_an_unterminated_json_record(tmp_path):
+    path = tmp_path / "talkback.jsonl"
+    path.write_bytes(b'{"partial": true}')
+    with store.locked(tmp_path):
+        store._append(path, {"complete": True}, store.TALK_LOG_MAX)
+    old, new = path.read_bytes().splitlines()
+    with pytest.raises(ValueError):
+        json.loads(old)
+    assert json.loads(new) == {"complete": True}

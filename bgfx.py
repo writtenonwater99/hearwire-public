@@ -380,9 +380,37 @@ class BackgroundFilter:
         return y
 
 
-def worker(output):
+def _parent_watch(pid):
+    """Return a no-arg callable: False once supervisor `pid` has exited.
+
+    Windows never re-parents orphans, so os.getppid() keeps naming a dead supervisor;
+    hold a SYNCHRONIZE handle opened while it is alive instead (also immune to PID reuse)."""
+    if not pid:
+        return lambda: True
+    if os.name == "nt":
+        try:
+            import ctypes as c
+            from ctypes import wintypes as w
+
+            k32 = c.WinDLL("kernel32")
+            k32.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+            k32.OpenProcess.restype = w.HANDLE
+            k32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+            k32.WaitForSingleObject.restype = w.DWORD
+            handle = k32.OpenProcess(0x00100000, False, int(pid))   # SYNCHRONIZE
+            if not handle:
+                return lambda: False
+            return lambda: k32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT: still running
+        except Exception:
+            return lambda: True
+    return lambda: os.getppid() == int(pid)
+
+
+def worker(output, supervisor_pid=None):
     import numpy as np
     import sounddevice as sd
+
+    supervisor_alive = _parent_watch(supervisor_pid)
 
     c = cfg()
     mixes = sound_mix.Watcher(HERE, c)
@@ -489,6 +517,9 @@ def worker(output):
         _touch(READY)
         last_stat = last_beat = time.time()
         while not os.path.exists(STOP):
+            if time.time() - last_beat > 0.5 and not supervisor_alive():
+                log("worker: supervisor is gone; exiting")   # nobody would ever stop this orphan
+                break
             st["speaking"] = os.path.exists(SPEAKING)
             st["vol"] = slider_gain()
             latest = mixes.current()                 # a stat at most every 0.25 s; re-read on change
@@ -691,7 +722,8 @@ def supervise():
                 proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "worker", ep.name(real)],
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.PIPE, creationflags=flags,
-                                        env=dict(os.environ, HEARWIRE_BGFX_WORKER_LOG="1"))
+                                        env=dict(os.environ, HEARWIRE_BGFX_WORKER_LOG="1",
+                                                 HEARWIRE_BGFX_SUPERVISOR=str(os.getpid())))
                 threading.Thread(target=log_worker_errors, args=(proc.stderr,), daemon=True).start()
                 t0 = time.time()
                 while time.time() - t0 < 15 and proc.poll() is None and not os.path.exists(READY):
@@ -742,7 +774,8 @@ def main():
         return supervise()
     if cmd == "worker":
         try:
-            worker(sys.argv[2])
+            sup = os.environ.get("HEARWIRE_BGFX_SUPERVISOR", "")
+            worker(sys.argv[2], int(sup) if sup.isdigit() else None)
             return 0
         except Exception as e:
             log(f"worker: error {e!r}")

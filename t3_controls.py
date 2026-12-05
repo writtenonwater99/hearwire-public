@@ -35,10 +35,6 @@ clean = remote.clean
 entries = remote.entries
 
 
-def owns(path):
-    return path.split("?", 1)[0].startswith(PREFIX + "/")
-
-
 def feature(op):
     if op in ("archive", "unarchive"):
         return "organize"
@@ -753,8 +749,6 @@ def handle(handler, method):
                 or (method == "GET" and not may_read(handler, origin))
                 or (route in ("listen", "digest") and not speech_controls(handler, origin))):
             return error(handler, 403, "forbidden")
-        if route == "photo" and not may_control(handler, origin):
-            return error(handler, 403, "forbidden")
         fields = request_fields(op, obj)
         allowed = (fields.keys() - {"op"}) | {"origin"}
         if route == "action":
@@ -819,23 +813,9 @@ def handle(handler, method):
             from delivery_receipts import note
 
             note(handler, origin=origin, thread=fields.get("thread"), request_id=fields.get("requestId"))
-            if op in ("archive", "unarchive", "settle", "unsettle", "pin", "unpin", "snooze", "unsnooze"):
+            if op in ("archive", "unarchive"):
                 try:
-                    box = handler.hub.inbox
-                    pair = (origin, fields["thread"])
-                    bridge_until = box.clock() + box.PENDING_NATIVE_S
-                    if op in ("archive", "unarchive"):
-                        box.annotate(pair, archived=op == "archive")
-                    elif op == "settle":
-                        cur = box.find(*pair)
-                        if cur:
-                            box.annotate(pair, settled=None, settled_bridge=[cur["revision"], bridge_until])
-                    elif op == "unsettle":
-                        box.annotate(pair, settled=None, settled_bridge=None)
-                    elif op in ("pin", "unpin"):
-                        box.annotate(pair, pinned=None, pinned_bridge=[op == "pin", bridge_until])
-                    elif op == "unsnooze":
-                        box.annotate(pair, snoozed_until=None, snoozed_bridge=[None, bridge_until])
+                    handler.hub.inbox.annotate((origin, fields["thread"]), archived=op == "archive")
                 except OSError:
                     pass  # T3 has already applied the action.
             audit(handler, origin, fields.get("thread", "hearwire-quiet-digest"), op)

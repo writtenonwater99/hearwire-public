@@ -344,7 +344,10 @@ def cli_snapshot(argv, thread, limit, timeout):
         shown = json.loads(response.stdout)
     except ValueError:
         # Some CLI versions print a multi-line migration warning before the JSON record.
-        shown = json.loads(response.stdout.rstrip().rsplit(b"\n", 1)[-1])
+        try:
+            shown = json.loads(response.stdout.rstrip().rsplit(b"\n", 1)[-1])
+        except ValueError:
+            return None, "T3 returned an invalid thread"
     return (shown, "") if isinstance(shown, dict) else (None, "T3 returned an invalid thread")
 
 
@@ -379,12 +382,15 @@ def read(thread, limit, clip, *, copy_reply=False, media=False, turns=False, mes
     shown, error = cli_snapshot(argv, thread, limit, 30)
     if shown is None:
         return False, error
-    info = shown.get("thread") or {}
+    info = shown.get("thread", {})
+    rows = shown.get("messages")
+    if not isinstance(info, dict) or (rows is not None and not isinstance(rows, list)):
+        return False, "T3 returned an invalid thread"
     if info.get("threadId", thread) != thread:
         return False, "T3 returned another thread"
     roles = ("assistant",) if copy_reply else ("user", "assistant")
     messages = []
-    for m in shown.get("messages") or []:
+    for m in rows or []:
         if isinstance(m, dict) and m.get("role") in roles:
             text = visible_text(m.get("text"))
             text = clean(text, len(text), multiline=True)

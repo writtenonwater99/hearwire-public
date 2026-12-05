@@ -231,6 +231,7 @@ class SpeechToText:
         self.condition_on_previous = condition_on_previous is True
         self._models = {}          # "en" -> small.en, "multi" -> the language pack's model
         self._lock = threading.Lock()
+        self._closing = threading.Event()
         self._calls = threading.local()
         self._device = device if device in ("auto", "cuda", "cpu") else "auto"
         self._cuda_available = None
@@ -295,6 +296,11 @@ class SpeechToText:
         with self._lock:
             self._evict_locked()
 
+    def close_in_background(self):
+        """Stop accepting recognition and unload after the active call frees the decoder."""
+        self._closing.set()
+        threading.Thread(target=self.unload, name="Hearwire STT unload", daemon=True).start()
+
     def set_idle_unload(self, seconds):
         with self._lock:
             self.idle_unload_s = _idle_timeout(seconds)
@@ -305,6 +311,8 @@ class SpeechToText:
         if self._timer:
             self._timer.cancel()
             self._timer = None
+        if self._closing.is_set():
+            return
         if self.idle_unload_s == 0:
             self._evict_locked()
         elif self._models:
@@ -320,7 +328,7 @@ class SpeechToText:
     def prewarm(self):
         """Load the configured model when it can be retained for a later clip."""
         with self._lock:
-            if self.idle_unload_s:
+            if self.idle_unload_s and not self._closing.is_set():
                 try:
                     self._load_locked(self.language)
                 finally:
@@ -369,6 +377,10 @@ class SpeechToText:
         if not self._lock.acquire(blocking=wait):
             return None
         try:
+            if self._closing.is_set():
+                if not wait:
+                    return None
+                raise ModelUnavailable("The speech decoder has closed.")
             if partial and not self.idle_unload_s:
                 return None
             locked = monotonic()

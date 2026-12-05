@@ -193,6 +193,8 @@ def test_low_resource_speech_uses_state_changes_without_a_meter_timer():
 
     lights = EdgeLights.__new__(EdgeLights)
     lights.theme = SimpleNamespace(low_resource=True)
+    lights.outer_host = None
+    lights.content = Mock()
     lights.alive = True
     lights.anchor = Mock()
     lights.allowed = None

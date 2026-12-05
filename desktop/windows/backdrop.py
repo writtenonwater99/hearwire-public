@@ -346,11 +346,19 @@ class Backdrop:
         try:
             attached = self.attach(window, mode)
         except (OSError, AttributeError, ValueError):
-            self.detach()
-            attached = False
+            self._fallback(window)
+            return False
         # Acrylic carries the opacity itself; a native failure falls back to the faded flat panel.
         self.fade(window, not attached)
         return attached
+
+    def _fallback(self, window=None):
+        window = self.window if window is None else window
+        try:
+            self.detach()
+        finally:
+            if window is not None:
+                self.fade(window, True)
 
     def fade(self, window, solid):
         """Hold `window` at `solid_alpha(opacity)` when `solid`, else at full alpha (never both)."""
@@ -457,12 +465,12 @@ class Backdrop:
         enabled = bool(enabled)
         if enabled != self.passthrough:
             self.passthrough = enabled
-            if enabled:
-                self.release_press()
             try:
+                if enabled:
+                    self.release_press()
                 self.sync()
-            except OSError:
-                self.detach()
+            except (OSError, AttributeError, ValueError):
+                self._fallback()
 
     def set_opacity(self, opacity):
         """Show `opacity` (0 clearest, 100 solid) now when the backdrop is live; keep it for later otherwise."""
@@ -476,10 +484,7 @@ class Backdrop:
             self.tint()
             self.sync()
         except (OSError, AttributeError, ValueError):
-            window = self.window
-            self.detach()
-            if window is not None:
-                self.fade(window, True)
+            self._fallback()
             return False
         return True
 
@@ -501,7 +506,7 @@ class Backdrop:
             self.tint()
             self.sync()
         except (OSError, AttributeError, ValueError):
-            self.detach()
+            self._fallback()
             return False
         return True
 
@@ -631,7 +636,7 @@ class Backdrop:
                 self.sync()
                 if (notify := getattr(self, "on_position", None)) and self.defer:
                     notify()
-            except OSError:
+            except (OSError, AttributeError, ValueError):
                 # Tk must be restored outside the native window procedure.
                 if self.defer is not None:
                     self.defer(self._detach_if_current, hwnd, self.underlay)
@@ -641,10 +646,7 @@ class Backdrop:
 
     def _detach_if_current(self, hwnd, underlay):
         if self.hwnd == hwnd and self.underlay == underlay:
-            try:
-                self.sync()
-            except OSError:
-                self.detach()
+            self._fallback()
 
     # Input forwarding from the catcher to Tk.
     def target(self, screen):

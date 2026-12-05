@@ -1,4 +1,5 @@
 ﻿"""Write side of the authenticated relay protocol. The transport supplies origin."""
+import hashlib
 import json
 import math
 import os
@@ -187,6 +188,9 @@ APP_REPLY = "AppReply"
 CAPTION_REPLY = "CaptionReply"
 POLICY_REPLY = "PolicyReply"
 REPLY_EVENTS = ("Stop", "MessageDisplay")
+FOLLOW_REPLY = "FollowReply"
+REPLY_ROUTES_FILE = "reply-routes.json"
+REPLY_ROUTE_TTL_S = 15 * 60
 
 
 def ordinary_selection(root):
@@ -198,6 +202,28 @@ def ordinary_selection(root):
     settings = json.loads(read(root / speech_policy.FILE, 1024**2, "{}"))
     require(not speech_policy.active(speech_policy._settings(settings)), "missing active policy marker")
     return read(root / "speaker", 256, "").strip()
+
+
+def reply_route_key(origin, thread_id):
+    return hashlib.sha256(f"{origin}\0{thread_id}".encode()).hexdigest()
+
+
+def defer_reply_to_hub(root, origin, selected, event):
+    """A restricted writer can defer a known follow-origin reply before a speaker sees it."""
+    from ssh_spool import consumer_ready, ordinary_reply
+
+    if selected in (None, "muted") or (root / "muted").exists() or not ordinary_reply(event):
+        return False
+    thread_id = event.get("_thread") or event.get("session_id")
+    if not isinstance(thread_id, str) or not store.THREAD.fullmatch(thread_id):
+        return False
+    try:
+        routes = json.loads(read(root / REPLY_ROUTES_FILE, 64 * 1024, "{}"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    route = routes.get(reply_route_key(origin, thread_id)) if isinstance(routes, dict) else None
+    return (isinstance(route, list) and len(route) == 2 and route[0] != selected and number(route[1])
+            and -5 <= time.time() - route[1] <= REPLY_ROUTE_TTL_S and consumer_ready(root))
 
 
 def queued_local_reply(root, selected, event):
@@ -273,7 +299,8 @@ def _forward(root, origin, body, local, bind_reply):
         require(event.get("hook_event_name") == "Stop" and rec is not None
                 and rec["thread"] == event.get("_thread"), "invalid playback offer")
     selected = None if start else ordinary_selection(root)
-    direct = selected == origin and not checked(root / "muted").exists() and (not local or any(
+    deferred = not start and defer_reply_to_hub(root, origin, selected, event)
+    direct = not deferred and selected == origin and not checked(root / "muted").exists() and (not local or any(
         d["id"] == origin and d["transport"] == "local" for d in store.records(root)))
     if rec is not None:
         authenticated(rec, origin, "origin")
@@ -292,7 +319,10 @@ def _forward(root, origin, body, local, bind_reply):
     if direct:
         return direct_offer(root, origin, event)
     event = dict(event, _origin=origin)
-    record = queued_local_reply(root, selected, event) if bind_reply else event
+    if deferred:
+        record = dict(hook_event_name=FOLLOW_REPLY, speech=event)
+    else:
+        record = queued_local_reply(root, selected, event) if bind_reply else event
     append_event(root, record)
     return {"ok": True, "handled": True}
 
@@ -313,13 +343,21 @@ def _register(root, origin, body):
 
 
 def _request(root, origin, verb, key, now):
-    lines = read(root / "inbox.jsonl", store.INBOX_MAX + 128 * 1024, "").split("\n")
-    for line in reversed(lines):
+    limit = store.INBOX_MAX + 128 * 1024
+    try:
+        with checked(root / "inbox.jsonl").open("rb") as stream:
+            raw = stream.read(limit + 1)
+    except FileNotFoundError:
+        raw = b""
+    require(len(raw) <= limit, "hub file exceeds limit")
+    for line in reversed(raw.split(b"\n")):
         if not line:
             continue
-        rec = json.loads(line)
-        require(isinstance(rec, dict), "invalid inbox record")
-        if rec.get("id") != key:
+        try:
+            rec = json.loads(line.decode("utf8"))
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(rec, dict) or rec.get("id") != key:
             continue
         kind = rec.get("kind")
         require(rec.get("to") == origin, "wrong request recipient")

@@ -63,7 +63,10 @@ VT_BLOB = 65
 WAVE_FORMAT_IEEE_FLOAT = 3
 S_OK = 0
 SYNCHRONIZE = 0x00100000
-WAIT_OBJECT_0 = 0x00000000
+
+# COM objects/thunks from an activation that timed out. Windows may still call `completed()`
+# later, so its handler, vtable and callbacks must outlive the stream (never freed).
+_ORPHANS: list = []
 
 
 def supported(config: dict | None = None) -> bool:
@@ -93,7 +96,6 @@ if sys.platform == "win32":
     IID_HANDLER = Guid.parse("41d949ab-9862-444a-80f6-c261334da5eb")
     IID_AUDIO_CLIENT = Guid.parse("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")
     IID_CAPTURE_CLIENT = Guid.parse("c8adbd64-e71e-48a0-a4de-185c395cd317")
-    IID_METER_INFO = Guid.parse("c02216f6-8c67-4b5b-9d00-d008e73e0064")
     E_NOINTERFACE = c.c_long(0x80004002).value
     E_POINTER = c.c_long(0x80004003).value
 
@@ -175,13 +177,11 @@ class ProcessLoopbackStream:
 
         self._kernel32.CreateEventW.argtypes = [c.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR]
         self._kernel32.CreateEventW.restype = w.HANDLE
-        self._kernel32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
-        self._kernel32.WaitForSingleObject.restype = w.DWORD
         self._kernel32.CloseHandle.argtypes = [w.HANDLE]
         self._kernel32.CloseHandle.restype = w.BOOL
 
         done = threading.Event()
-        box = {"hr": -1, "client": c.c_void_p()}
+        box = {"hr": -1, "client": c.c_void_p(), "abandoned": False}
 
         def qi(this, riid, ppv):
             if not ppv:
@@ -205,8 +205,13 @@ class ProcessLoopbackStream:
                 unk = c.c_void_p()
                 get_res = method(op, 3, c.c_long, c.POINTER(c.c_long), c.POINTER(c.c_void_p))
                 get_res(op, c.byref(hr_act), c.byref(unk))
-                box["hr"] = hr_act.value
-                box["client"] = unk
+                if box["abandoned"]:
+                    # The constructor already timed out and raised: nobody owns this client.
+                    if unk.value:
+                        method(unk.value, 2, w.ULONG)(unk.value)
+                else:
+                    box["hr"] = hr_act.value
+                    box["client"] = unk
             finally:
                 done.set()
             return S_OK
@@ -249,7 +254,15 @@ class ProcessLoopbackStream:
             c.byref(op_out),
         )
         self.op = op_out.value
-        if hr < 0 or not done.wait(timeout=timeout_s) or box["hr"] < 0 or not box["client"].value:
+        completed_in_time = hr >= 0 and done.wait(timeout=timeout_s)
+        if hr >= 0 and not completed_in_time:
+            # A late completed() may still arrive on an MTA thread: let it release the client
+            # itself, and keep the operation, handler and thunks alive so it never touches freed memory.
+            box["abandoned"] = True
+            _ORPHANS.append((self.op, self._handler, self._vtbl, self._qi_cb, self._add_cb,
+                             self._rel_cb, self._done_cb, self._params, self._prop, box, done))
+            self.op = None  # owned by _ORPHANS now; close() must not Release it
+        if not completed_in_time or box["hr"] < 0 or not box["client"].value:
             self.close()
             raise OSError(
                 f"ActivateAudioInterfaceAsync(pid={self.pid}) failed "
@@ -518,6 +531,7 @@ class WinTapMuffler:
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._fade_out_ev = threading.Event()
+        self._abandon_ev = threading.Event()
         self._done_ev = threading.Event()
         self._done_ev.set()
         self._thread: threading.Thread | None = None
@@ -570,6 +584,7 @@ class WinTapMuffler:
                 return True
             self._stop_ev.clear()
             self._fade_out_ev.clear()
+            self._abandon_ev.clear()
             self._done_ev.clear()
             self._thread = threading.Thread(
                 target=self._run_worker,
@@ -590,6 +605,46 @@ class WinTapMuffler:
             self._stop_ev.set()
             self._done_ev.wait(timeout=0.25)
         self._thread = None
+
+    def abandon(self, ducker, timeout_s: float = 1.0) -> None:
+        """Stop the worker NOW while the duck stays held (e.g. before PortAudio re-initialises).
+
+        The worker brings its near-muted sessions back up to plain duck (`normal * factor`)
+        before closing its streams; if it does not finish in time, do that here instead so
+        speech never continues over a silenced background."""
+        t = self._thread
+        if t is None or not t.is_alive():
+            self._thread = None
+            return
+        self._abandon_ev.set()
+        self._stop_ev.set()
+        if not self._done_ev.wait(timeout=timeout_s):
+            self.log("win_tap: worker did not stop in time; restoring plain duck from the caller")
+        self._thread = None
+        self._restore_plain_from_ducker(ducker)
+
+    def _restore_plain_from_ducker(self, ducker) -> None:
+        held = getattr(ducker, "held", None) or {}
+        if not held:
+            return
+        factor = max(0.0, min(1.0, float(ducker.factor)))
+        try:
+            sessions = ducker._sessions()
+        except Exception as exc:
+            self.log(f"win_tap: abandon enumeration failed {exc!r}")
+            return
+        for s in sessions:
+            try:
+                entry = held.get(ducker._app(s))
+                key = ducker._session_key(s)
+                if not entry or key not in entry["sessions"]:
+                    continue
+                normal = float(entry["sessions"][key])
+                volume = s.SimpleAudioVolume
+                if float(volume.GetMasterVolume()) <= normal * NEAR_MUTE + 0.01 < normal * factor:
+                    volume.SetMasterVolume(max(0.0, normal * factor), None)
+            except Exception as exc:
+                self.log(f"win_tap: abandon restore failed {exc!r}")
 
     def _collect_target_sessions(self, ducker):
         """Return (endpoint_id, [(session, key, app, pid, normal), ...]) for actively playing (`State == 1`) held sessions."""
@@ -635,6 +690,9 @@ class WinTapMuffler:
 
         trees: list[_TreeState] = []
         out_stream = None
+        restore_plain = False   # exiting while Bella still speaks: bring sessions back to plain duck
+        normals_dirty = False
+        last_persist = time.monotonic()
         comtypes.CoInitialize()
         try:
             endpoint_id, targets = self._collect_target_sessions(ducker)
@@ -740,32 +798,44 @@ class WinTapMuffler:
 
                 # Poll session slider changes & default endpoint changes
                 if now - last_poll >= POLL_SESSIONS_S:
-                    last_poll = now
-                    ep_now = core_audio.default_render(details=False)
-                    if endpoint_id and ep_now and ep_now.id != endpoint_id and not endpoint_id.startswith("default"):
-                        self.log("win_tap: default render endpoint changed mid-speech; stopping tap")
-                        break
-                    latest_mix = watcher.current()
-                    if latest_mix != cur_mix:
-                        cur_mix = latest_mix
-                        fx.target(*sound_mix.filter_targets(cur_mix, fx_cfg))
-                    for tree in trees:
-                        updated = []
-                        for s, key, app, normal in tree.sessions:
-                            try:
-                                cur_v = float(s.SimpleAudioVolume.GetMasterVolume())
-                                target_v = max(0.0005, normal * NEAR_MUTE)
-                                if cur_v > target_v + 0.015:
-                                    # User or app raised volume mid-speech: adopt new normal & re-settle
-                                    normal = cur_v
-                                    if app in ducker.held and key in ducker.held[app]["sessions"]:
-                                        ducker.held[app]["sessions"][key] = normal
-                                    s.SimpleAudioVolume.SetMasterVolume(max(0.0005, normal * NEAR_MUTE), None)
-                                    tree.reset_buffer(now + SETTLE_S)
-                            except Exception:
-                                pass
-                            updated.append((s, key, app, normal))
-                        tree.sessions = updated
+                    if self._stop_ev.is_set() or self._fade_out_ev.is_set():
+                        # release() is about to restore normal volumes: never adopt a new normal now
+                        if self._stop_ev.is_set():
+                            break
+                        last_poll = now
+                    else:
+                        last_poll = now
+                        ep_now = core_audio.default_render(details=False)
+                        if endpoint_id and ep_now and ep_now.id != endpoint_id and not endpoint_id.startswith("default"):
+                            self.log("win_tap: default render endpoint changed mid-speech; stopping tap")
+                            restore_plain = True
+                            break
+                        latest_mix = watcher.current()
+                        if latest_mix != cur_mix:
+                            cur_mix = latest_mix
+                            fx.target(*sound_mix.filter_targets(cur_mix, fx_cfg))
+                        for tree in trees:
+                            updated = []
+                            for s, key, app, normal in tree.sessions:
+                                try:
+                                    cur_v = float(s.SimpleAudioVolume.GetMasterVolume())
+                                    target_v = max(0.0005, normal * NEAR_MUTE)
+                                    if cur_v > target_v + 0.015:
+                                        # User or app raised volume mid-speech: adopt new normal & re-settle
+                                        normal = cur_v
+                                        if app in ducker.held and key in ducker.held[app]["sessions"]:
+                                            ducker.held[app]["sessions"][key] = normal
+                                            normals_dirty = True
+                                        s.SimpleAudioVolume.SetMasterVolume(max(0.0005, normal * NEAR_MUTE), None)
+                                        tree.reset_buffer(now + SETTLE_S)
+                                except Exception:
+                                    pass
+                                updated.append((s, key, app, normal))
+                            tree.sessions = updated
+                        if normals_dirty and now - last_persist >= LEDGER_PERSIST_S:
+                            # The crash ledger must learn the new normal too, or a crash restores the old one
+                            normals_dirty = not _persist_held(ducker, self.log)
+                            last_persist = now
 
                 # Mix 10 ms block across ready trees
                 any_ready = any(now >= tree.settle_until for tree in trees)
@@ -809,16 +879,24 @@ class WinTapMuffler:
                 if self._fade_out_ev.is_set() and fade_out_step >= fade_out_blocks:
                     break
         except Exception as exc:
-            self.log(f"win_tap: worker exited on error {exc!r}; restoring plain duck")
-            # If we exit early while Bella is still speaking, bring near-muted sessions up to Plain Duck
-            plain = max(0.0, min(1.0, float(getattr(ducker, "factor", 0.35))))
-            for tree in trees:
-                for s, _key, _app, normal in tree.sessions:
-                    try:
-                        s.SimpleAudioVolume.SetMasterVolume(max(0.0, normal * plain), None)
-                    except Exception:
-                        pass
+            if self._stop_ev.is_set() and not self._abandon_ev.is_set():
+                # release() is restoring normal volumes right now; plain duck would fight it
+                self.log(f"win_tap: worker exited on error {exc!r} while stopping")
+            else:
+                self.log(f"win_tap: worker exited on error {exc!r}; restoring plain duck")
+                restore_plain = True
         finally:
+            if restore_plain or self._abandon_ev.is_set():
+                # Exiting early while Bella is still speaking: bring near-muted sessions up to Plain Duck
+                plain = max(0.0, min(1.0, float(ducker.factor)))
+                for tree in trees:
+                    for s, _key, _app, normal in tree.sessions:
+                        try:
+                            s.SimpleAudioVolume.SetMasterVolume(max(0.0, normal * plain), None)
+                        except Exception:
+                            pass
+            if normals_dirty:
+                _persist_held(ducker, self.log)
             if out_stream is not None:
                 try:
                     out_stream.stop()
@@ -835,6 +913,21 @@ class WinTapMuffler:
             except Exception:
                 pass
             self._done_ev.set()
+
+
+LEDGER_PERSIST_S = 1.0
+
+
+def _persist_held(ducker, log_fn) -> bool:
+    """Write the ducker's in-memory normals (adopted mid-reply) to the crash ledger."""
+    persist = getattr(ducker, "persist_held", None)
+    if persist is None:
+        return True
+    try:
+        return bool(persist())
+    except Exception as exc:
+        log_fn(f"win_tap: ledger update failed {exc!r}")
+        return False
 
 
 def _run_watchdog(parent_pid: int, root_dir: str) -> int:
@@ -862,7 +955,8 @@ def _run_watchdog(parent_pid: int, root_dir: str) -> int:
             os.chdir(root_dir)
             import speaker
 
-            ducker = speaker.Ducker(0.35, repair=False)
+            # Each ledger entry records the factor it was ducked at; this is only the fallback.
+            ducker = speaker.Ducker(speaker.cfg()["duck_factor"], repair=False)
             if ducker.ok:
                 ducker.repair(force=False)
         except Exception:

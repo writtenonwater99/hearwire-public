@@ -46,7 +46,9 @@ def test_reply_recipient_is_hidden_only_for_the_same_fingerprinted_thread():
         "To Codex · Recording destination")
 
 
-def test_disclosure_defaults_open_and_round_trips_through_panel_preferences(tmp_path, monkeypatch):
+def test_speaker_output_disclosure_defaults_closed_and_toggles_in_place(tmp_path, monkeypatch):
+    """Mac Build 34 parity: the speaker-output list starts closed on every launch, opens and
+    closes in place on the Home page, and never resizes the panel or persists a preference."""
     shell = Mock()
     monkeypatch.setattr(tray, "_Shell", Mock(return_value=shell))
     root = Mock(theme=SimpleNamespace(px=lambda x: x, low_resource=True))
@@ -55,22 +57,25 @@ def test_disclosure_defaults_open_and_round_trips_through_panel_preferences(tmp_
     app.config, app.smoke, app.settings = config, False, {}
     app.mic_active = False
     icon = tray.Tray(root, app)
-    assert icon.speaker_output_open
-    clip = Mock(winfo_ismapped=Mock(return_value=True), winfo_height=Mock(return_value=105),
-                winfo_reqheight=Mock(return_value=105))
-    group = Mock(master=clip, winfo_reqheight=Mock(return_value=105))
-    heading = Mock()
-    home = SimpleNamespace(compact_view=False, speaker_list=group)
-    icon.pages = SimpleNamespace(home=home, current=home, sheet=None)
-    icon.popup = Mock(winfo_height=Mock(return_value=456))
-    icon.panel_limits = lambda: (1000, 1000)
-
-    icon.toggle_speaker_output(clip, group, heading)
     assert not icon.speaker_output_open
-    clip.pack_forget.assert_called_once_with()
-    shell.resize.assert_called_once_with(icon.popup, 408, 351, pinned_gap=0)
-    assert icon.speaker_resize is None
-    assert icon.panel_size() == (408, 351)
+    icon.refresh_top = Mock()
+    icon.toggle_speaker_output()                  # no panel open yet: nothing to disclose
+    assert not icon.speaker_output_open
+    icon.popup, icon.pinned = Mock(), False
+    icon.toggle_speaker_output()
+    assert icon.speaker_output_open and icon.rendered is None
+    icon.output_expanded, icon.output_order = True, ("a", "b")
+    icon.toggle_speaker_output()
+    assert not icon.speaker_output_open and not icon.output_expanded and icon.output_order == ()
+    icon.toggle_speaker_output()
+    icon.collapse_speaker_output()
+    assert not icon.speaker_output_open
+    assert icon.refresh_top.call_count == 4
+    icon.pinned = True                            # a pinned panel keeps its layout
+    icon.toggle_speaker_output()
+    assert not icon.speaker_output_open
+    shell.resize.assert_not_called()
+    assert not config.exists()
     assert not tray.Tray(root, SimpleNamespace(settings=load_settings(config))).speaker_output_open
 
 

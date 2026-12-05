@@ -462,3 +462,24 @@ def test_instant_prompt_confirmations_and_mid_run_voice_followups(tmp_path):
     finally:
         reader.close()
         con.close()
+
+
+def test_iso_activity_times_are_used_and_malformed_times_are_ignored(tmp_path):
+    recent = [
+        dict(origin="laptop", thread="audio", text="Numeric", at=NOW - 20),
+        dict(origin="laptop", thread="audio", text="Latest", at=_stamp(NOW - 10)),
+        dict(origin="laptop", thread="audio", text="Malformed", at="not a time"),
+    ]
+    sends = [
+        dict(kind="sent", to="laptop", thread="audio", text="Valid", logged=_stamp(NOW - 5)),
+        dict(kind="sent", to="laptop", thread="audio", text="Malformed", logged="NaN"),
+    ]
+    (tmp_path / "talkback.jsonl").write_text("\n".join(map(json.dumps, sends)) + "\n")
+    spoken = smart_router.recent_spoken_by_thread(recent)[("laptop", "audio")]
+    assert [(item["text"], item["at"]) for item in spoken] == [("Latest", NOW - 10), ("Numeric", NOW - 20)]
+    assert [item["at"] for item in smart_router.owner_recent_sends(tmp_path)] == [NOW - 5]
+    result = smart_router.suggest("continue", [
+        _session("invalid", "Other", at="broken"),
+        _session("audio", "Audio", at=_stamp(NOW - 100)),
+    ], now=NOW, hub_recent=recent, root=tmp_path, allow_llm=False)
+    assert result["verdict"] == "send"

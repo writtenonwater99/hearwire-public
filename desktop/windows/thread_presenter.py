@@ -369,12 +369,14 @@ class ThreadRefresher:
         self._running = False
         self._again = False
         self._stopped = False
+        self._paused = True
 
     def start(self, *, immediate=False):
         """Begin polling. ``immediate`` fetches now (right after a send); the timer
         is always armed so the next poll still arrives on schedule."""
-        if self._stopped:
+        if self._stopped or not self._paused:
             return
+        self._paused = False
         self._arm()
         if immediate:
             self._fetch()
@@ -382,6 +384,12 @@ class ThreadRefresher:
     def stop(self):
         """End all refresh work: cancel the timer and ignore every in-flight reply."""
         self._stopped = True
+        self.pause()
+
+    def pause(self):
+        """Suspend polling while the page is hidden."""
+        self._paused = True
+        self._again = False
         if self._timer is not None:
             self.cancel(self._timer)
             self._timer = None
@@ -398,7 +406,7 @@ class ThreadRefresher:
         self._fetch()
 
     def _arm(self):
-        if self._stopped or self._timer is not None or not self.alive():
+        if self._stopped or self._paused or self._timer is not None or not self.alive():
             return
         self._timer = self.schedule(self.interval, self._tick)
 
@@ -410,6 +418,8 @@ class ThreadRefresher:
         self._arm()
 
     def _fetch(self):
+        if self._paused:
+            return
         if self._running:
             self._again = True       # coalesce: remember, don't run in parallel
             return

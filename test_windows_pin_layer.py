@@ -286,29 +286,18 @@ def test_tray_menu_and_keyboard_reach_a_pinned_panel(pinned_app):
     assert pin.winfo_viewable() and pin.cget("takefocus") != 0
 
 
-def test_only_the_anchored_flyout_light_dismisses(monkeypatch):
+def test_flyout_stays_open_on_blur(monkeypatch):
     from test_windows_tray import make_tray as fake
 
     icon, _, _ = fake(monkeypatch)
     icon.popup = window = Mock()
     icon.pages = Mock(sheet=None, current=Mock(key="home"))
-    icon.activated = True
     window.focus_displayof.return_value = None
     icon._dismiss = Mock()
-    # By default (Mac Build 31 parity), unpinned panels stay open on blur and soften glass focus instead.
-    assert icon.light_dismiss_on_blur is False
     for pinned, moved in ((False, False), (True, False), (False, True)):
         icon.pinned, icon.manually_positioned = pinned, moved
-        icon._dismiss.reset_mock()
         icon._check_focus(window)
-        assert icon._dismiss.called is False
-    # When explicit light_dismiss_on_blur is opted in, only the unpinned unmoved flyout dismisses.
-    icon.light_dismiss_on_blur = True
-    for pinned, moved, dismissed in ((False, False, True), (True, False, False), (False, True, False)):
-        icon.pinned, icon.manually_positioned = pinned, moved
-        icon._dismiss.reset_mock()
-        icon._check_focus(window)
-        assert icon._dismiss.called is dismissed
+    icon._dismiss.assert_not_called()
 
 
 @pytest.mark.parametrize("pinned_app", [("glass", 96)], indirect=True)

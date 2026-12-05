@@ -32,8 +32,9 @@ def test_reply_waits_for_input_and_keeps_first_words_at_the_cue():
     capture = desk.talk.capture
     desk.tick(.6)
     assert desk.log[:3] == [("open",), ("cue", True), ("icon", True)]
+    vad = capture.vad          # a finished capture lets go of its detector; keep what it heard
     desk.tick(.7)
-    assert first_word in capture.vad.frames
+    assert first_word in vad.frames
     assert ("utterance", "thread", "window") in desk.log
 
 

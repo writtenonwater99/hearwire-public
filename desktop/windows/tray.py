@@ -5,6 +5,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import time
 
+from .backend import valid_panel_size
 from .icon import APP_ICON, INK_DARK, INK_LIGHT, dib, tray_rgba
 from .outer_glow import LIGHT_BLEED_DIP
 from .pin_layer import PinLayer, hint_until
@@ -403,7 +404,6 @@ class Tray:
         self.restyling = False
         self.presenting = False
         self.needs_anchor = True
-        self.activated = False
         self.keyboard_focus = False
         self.press_timers = {}
         self.last_spoken_frame = None
@@ -427,7 +427,6 @@ class Tray:
         self.resize_job = None
         self.resize_target = None
         self.manually_positioned = False
-        self.light_dismiss_on_blur = False
         self.rendered = None
         self.paint_pending = False
         self.fit_pending = False
@@ -597,7 +596,6 @@ class Tray:
     def _show_panel(self, *, entering=False):
         window = self.ensure_panel()
         if self.popup is None:
-            self.activated = False
             self.last_visibility = time.monotonic()
             self.needs_anchor = True
             self.popup = window
@@ -719,6 +717,7 @@ class Tray:
         window.bind("<FocusOut>", lambda event: self.root.after_idle(
             self._check_focus, window))
         window.bind("<Configure>", self._panel_configure)
+        window.bind("<Map>", self._panel_mapped)
         window.bind("<Unmap>", self._panel_unmapped)
         for sequence in ("<Enter>", "<Leave>", "<FocusIn>", "<FocusOut>", "<ButtonPress>", "<Tab>", "<Shift-Tab>"):
             window.bind(sequence, self.window_tools_event, add="+")
@@ -732,7 +731,7 @@ class Tray:
 
     @staticmethod
     def _valid_custom_size(raw):
-        if isinstance(raw, (list, tuple)) and len(raw) == 2 and all(type(v) in (int, float) and not isinstance(v, bool) for v in raw):
+        if valid_panel_size(raw):
             w_dip = max(_MIN_PANEL_DIP[0], min(_MAX_PANEL_DIP[0], round(raw[0])))
             h_dip = max(_MIN_PANEL_DIP[1], min(_MAX_PANEL_DIP[1], round(raw[1])))
             return (w_dip, h_dip)
@@ -929,7 +928,6 @@ class Tray:
         self.ensure_panel()
         page = self.pages.create(key, title, close)
         if self.popup is None:
-            self.activated = False
             self.last_visibility = time.monotonic()
             self.needs_anchor = True
             self.popup = self.panel
@@ -984,7 +982,18 @@ class Tray:
             self.root.after_idle(self.pin_layer.place_hotspot)
             self._sync_resize_grip()
 
+    def _panel_mapped(self, event):
+        if event.widget is self.popup:
+            page = self.pages.sheet or self.pages.current
+            resume = getattr(page, "resume_thread_refresh", None)
+            if resume is not None:
+                resume()
+
     def _panel_unmapped(self, event):
+        if event.widget is self.panel:
+            pause = getattr(self.pages.current, "pause_thread_refresh", None)
+            if pause is not None:
+                pause()
         if (event.widget is self.popup and not (self.closed or self.restyling or self.presenting)
                 and (event.widget.state() == "iconic" or not event.widget.winfo_ismapped())):
             self.popup = None
@@ -1016,10 +1025,7 @@ class Tray:
             return
         if self.root.theme.update_dpi(window):
             self.refresh_theme()
-            self.fit_panel()
-        elif self.pages.current is self.pages.home and self.pages.sheet is None:
-            # Moving to a shorter work area can change the available height at the same DPI.
-            self.fit_panel()
+        self.fit_panel()
 
     def annotate_panel(self, window):
         if self.popup is window:
@@ -1060,10 +1066,6 @@ class Tray:
             self.collapse_speaker_output()
             if not self.passive and self.controller.has_visible_voice_cooldown() is not True:
                 self.controller.pause_auto_send()
-            # Match Mac Build 31: unpinned panel & strip stay open on blur until explicitly closed.
-            if (getattr(self, "light_dismiss_on_blur", False) and self.activated
-                    and self.follows_anchor and not (self.menu_open or self.protected())):
-                self._dismiss()
 
     def focus_in_panel(self):
         focus = self.popup.focus_displayof() if self.popup is not None else None
@@ -1411,6 +1413,10 @@ class Tray:
         window = self.popup
         if window is None:
             return
+        page = self.pages.sheet or self.pages.current
+        dialog = getattr(page, "dialog", None)
+        if dialog is not None:
+            dialog.update_dimensions()
         if window.winfo_ismapped():
             if not self.fit_pending:
                 self.fit_pending = True
@@ -1706,6 +1712,9 @@ class Tray:
             # Hiding is not unpinning: the preference stays, the native click-through goes.
             self.pin_layer.suspend()
             self.pin_hint_until = 0.0
+            pause = getattr(current, "pause_thread_refresh", None)
+            if pause is not None:
+                pause()
             window.withdraw()
             if self.passive:
                 self.root.after_idle(self.end_hidden_passive)

@@ -67,8 +67,8 @@ _BLOCKED = f"""CASE WHEN r.status = 'running' THEN (
                WHERE i.run_id = r.run_id AND i.status IN ('running', 'waiting')
                  AND i.type IN ('command_execution', 'dynamic_tool', 'subagent', 'file_change',
                                 'file_search', 'web_search', 'compaction')
-                 AND NOT (i.type = 'subagent' AND json_extract(i.payload_json, '$.origin') = 'app_owned')
-                 AND NOT {_WAIT_ITEM})) END"""
+                 AND NOT COALESCE(i.type = 'subagent' AND json_extract(i.payload_json, '$.origin') = 'app_owned', 0)
+                 AND NOT COALESCE({_WAIT_ITEM}, 0))) END"""
 _FAILURE = """CASE WHEN r.status = 'failed' THEN (
        SELECT json_extract(i.payload_json, '$.failure.{field}') FROM orchestration_v2_projection_turn_items i
        WHERE i.run_id = r.run_id AND i.type = 'error' AND json_valid(i.payload_json)
@@ -215,6 +215,12 @@ ORDER BY i.ordinal LIMIT 1
 """
 _REASONING_TIMED = _REASONING.format(updated="i.updated_at")
 _REASONING = _REASONING.format(updated="NULL")
+
+
+def _temporarily_locked(exc):
+    code = getattr(exc, "sqlite_errorcode", 0)
+    return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(exc).lower() in (
+        "database is locked", "database table is locked", "database schema is locked", "database is busy")
 
 
 def _owner_started(con, thread, run):
@@ -383,6 +389,7 @@ class Reader:
         self._working_runs = {}
         self._working_prompts = {}
         self._prompt_runs = {}
+        self._deferred_prompts = set()
         self._proven = {}
         self._message_updates = False
         self._item_updates = False
@@ -399,6 +406,7 @@ class Reader:
         self._working_runs = {}
         self._working_prompts = {}
         self._prompt_runs = {}
+        self._deferred_prompts = set()
         self._proven = {}
         self._message_updates = False
         self._item_updates = False
@@ -407,7 +415,7 @@ class Reader:
         with self._lock:
             self._reset()
 
-    def _working_observations(self, threads, query, *, owner_check=None):
+    def _working_observations(self, threads, query, *, owner_check=None, deferred=None):
         """Read foreground observations and qualify their authorship in one lifecycle snapshot."""
         observations = {}
         with self._lock:
@@ -423,8 +431,16 @@ class Reader:
                     run = self._working_runs.get(tid)
                     if not run:
                         continue
-                    row = self._con.execute(query, {"run": run, "tid": tid}).fetchone()
-                    if row and (owner_check is None or owner_check(self._con, tid, run)):
+                    try:
+                        row = self._con.execute(query, {"run": run, "tid": tid}).fetchone()
+                        owned = row and (owner_check is None or owner_check(self._con, tid, run))
+                    except sqlite3.OperationalError as exc:
+                        if not _temporarily_locked(exc):
+                            raise
+                        if deferred is not None:
+                            deferred.add(tid)
+                        continue
+                    if owned:
                         revision = revision_key("working:" + run)
                         prompt = self._working_prompts.get(tid)
                         not_before = 0
@@ -467,7 +483,9 @@ class Reader:
         notes = {}
         self.opening_timing = {}
         query = _OPENING_TIMED if self._message_updates else _OPENING
-        observed = self._working_observations(threads, query, owner_check=_owner_started)
+        deferred = self._deferred_prompts.copy()
+        threads = [tid for tid in threads if tid not in deferred]
+        observed = self._working_observations(threads, query, owner_check=_owner_started, deferred=deferred)
         for tid, (revision, (stamp, streaming, prefix, updated), prompt_text, not_before) in observed.items():
             at = _seconds(stamp)
             if at >= not_before and 0 <= now - at < 12:
@@ -482,10 +500,10 @@ class Reader:
                     self.opening_timing[tid] = timing
 
         # Priority 2: live foreground reasoning item on the current attempt/turn.
-        missing = [tid for tid in threads if tid not in notes]
+        missing = [tid for tid in threads if tid not in notes and tid not in deferred]
         if missing:
             r_query = _REASONING_TIMED if self._item_updates else _REASONING
-            reasoning = self._working_observations(missing, r_query, owner_check=_owner_started)
+            reasoning = self._working_observations(missing, r_query, owner_check=_owner_started, deferred=deferred)
             for tid, (revision, (stamp, status, streaming, prefix, updated), prompt_text, not_before) in reasoning.items():
                 at = _seconds(stamp) or _seconds(updated)
                 if not at or at < not_before or not 0 <= now - at < 15:
@@ -504,7 +522,7 @@ class Reader:
 
         # Priority 3: faithful prompt confirmation ONLY after giving real commentary/thinking
         # `fallback_delay` seconds to arrive first, so real model thinking is never pre-empted.
-        still_missing = [tid for tid in threads if tid not in notes]
+        still_missing = [tid for tid in threads if tid not in notes and tid not in deferred]
         if still_missing:
             with self._lock:
                 same_snapshot = False
@@ -649,7 +667,7 @@ class Reader:
                     self._identity = identity
                 version = self._con.execute("PRAGMA data_version").fetchone()[0]
                 cutoff = time.time() - AGE
-                if version != self._version:
+                if version != self._version or self._deferred_prompts:
                     since = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
                     # Bound VM work even if an alpha schema loses one of its discovery indexes.
                     deadline = time.monotonic() + 1
@@ -663,11 +681,18 @@ class Reader:
                         records = sorted(map(_record, rows),
                                          key=lambda r: (r["at"], r["thread"]), reverse=True)
                         working_prompts, prompt_runs = {}, {}
+                        deferred_prompts = set()
                         for rec in records:
                             tid = rec["thread"]
                             run_id = self._working_runs.get(tid)
                             if rec["phase"] == "working" and run_id:
-                                info = _latest_owner_prompt_in_run(self._con, tid, run_id)
+                                try:
+                                    info = _latest_owner_prompt_in_run(self._con, tid, run_id)
+                                except sqlite3.OperationalError as exc:
+                                    if not _temporarily_locked(exc):
+                                        raise
+                                    deferred_prompts.add(tid)
+                                    continue
                                 if info is not None:
                                     msg_id, msg_at, msg_text = info
                                     base_phase_at = rec.get("phase_at") or 0
@@ -684,6 +709,7 @@ class Reader:
                                     prompt_runs[tid] = run_id
                         self._working_prompts = working_prompts
                         self._prompt_runs = prompt_runs
+                        self._deferred_prompts = deferred_prompts
                         self._records = records
                     finally:
                         self._con.set_progress_handler(None, 0)

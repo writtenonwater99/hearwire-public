@@ -8,7 +8,10 @@ import pytest
 from hub import Hub
 import hub_store as store
 import inbox
-from test_hub import api, legacy_hub
+import test_hub
+
+api = test_hub.api
+legacy_hub = test_hub.legacy_hub
 
 
 def row(thread, now, phase="finished", revision="one", **fields):
@@ -291,3 +294,31 @@ def test_native_inbox_manage_bridges_immediate_refresh_until_registry_catches_up
     refresh_now(api.hub)
     woke, = load_response(api("GET", "/v1/inbox?settled=false"))["projects"][0]["threads"]
     assert woke["settled"] is False and woke["status"] == "working"
+
+
+def test_unsettle_uses_native_organize_and_bridges_stale_projection(api, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import inbox_actions
+    import t3_controls
+
+    now = time.time()
+    snapshot(tmp_path, "mac", row("t", now, t3=True, settled=True))
+    refresh_now(api.hub)
+    actions = []
+    connection = SimpleNamespace(call=lambda tool, **fields: actions.append((tool, fields)))
+    connection.connect = lambda: connection
+
+    def command(origin, kind, fields):
+        assert (origin, kind) == ("mac", "inbox_manage")
+        ok, data = inbox_actions.manage(fields)
+        return dict(status="ok", data=data) if ok else dict(status="failed")
+
+    monkeypatch.setattr(api.hub, "catalog", lambda origin: {"t3Remote": {"features": ["organize"]}})
+    monkeypatch.setattr(api.hub, "command", command)
+    monkeypatch.setattr(t3_controls.remote, "may_write", lambda _: True)
+    monkeypatch.setattr(t3_controls.remote, "client", lambda: connection)
+    result = load_response(api("POST", "/v1/inbox/settle", dict(origin="mac", thread="t", settled=False)))
+    assert result["backend"] == "t3"
+    assert actions == [("t3_thread_organize", {"threadId": "t", "action": "unsettle"})]
+    assert api.hub.inbox.listing("phone", {"settled": False})["projects"]

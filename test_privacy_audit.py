@@ -172,10 +172,11 @@ def test_stt_english_falls_back_to_verified_pack(tmp_path, monkeypatch):
     import language_packs
 
     monkeypatch.setitem(sys.modules, "faster_whisper", FakeFW)
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", FakeFW)   # speech_input imports download_model here
     monkeypatch.setattr(language_packs, "english_stt_path", lambda: pack)
 
     engine = stt.SpeechToText(model="small.en", language="en")
-    engine._load_english_locked()
+    engine._load_locked(language="en")
     assert loaded == [(str(pack), {"device": "cpu", "compute_type": "int8", "local_files_only": True})]
 
 

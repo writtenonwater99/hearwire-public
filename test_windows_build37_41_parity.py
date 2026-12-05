@@ -420,3 +420,14 @@ def test_talk_guards_transients_once_when_hands_free_listening_begins(monkeypatc
     desk.tick(.7)
     assert guards == [*started, unchecked + 1]
 
+
+
+def test_delegated_approval_identities_include_native_thread_and_session():
+    requests = [
+        {"id": "a", "thread": "t3:thread:subagent:one"},
+        {"id": "b", "session": "thread:delegated-task:two"},
+        {"id": "c", "origin": "pc", "session": "leaf"},
+        {"id": "d", "origin": "other", "session": "leaf"},
+        {"id": "e", "thread": "t3:normal"},
+    ]
+    assert threads.needs_you_approvals(requests, {("pc", "leaf")}) == tuple(requests[3:])

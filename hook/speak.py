@@ -464,23 +464,39 @@ def _claim_spawn():
     The old mtime marker was read-then-write: two hook events in the same second
     (MessageDisplay and Stop both fire on a turn) could both see it stale and both
     spawn. O_EXCL makes the create itself the arbiter, so the loser never spawns.
-    A lock older than the cooldown is stale and up for grabs -- unlinked, then
-    re-created under the same exclusive-create rule.
+    A lock older than the cooldown is stale and up for grabs: it is renamed to a
+    private tombstone first (an atomic step only one caller can win), so a slow
+    caller can never unlink a lock that a faster one has just re-created.
     """
     lock = os.path.join(STATE, "spawn.lock")
     try:
         private_dir(STATE)
         try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             if _age(lock) < SPAWN_COOLDOWN_S:
                 return False
+            tomb = f"{lock}.{os.getpid()}.{time.monotonic_ns()}.stale"
             try:
-                os.unlink(lock)                # both losers may unlink; only one re-creates
+                os.replace(lock, tomb)
             except OSError:
-                pass
+                return False                   # another caller took the stale lock first
             try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                if _age(tomb) < SPAWN_COOLDOWN_S:
+                    # Lost a race: we moved a lock someone just re-created. Put it back
+                    # (only if the slot is still free) and let its owner spawn.
+                    try:
+                        os.link(tomb, lock)
+                    except OSError:
+                        pass
+                    return False
+            finally:
+                try:
+                    os.unlink(tomb)
+                except OSError:
+                    pass
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 return False
         try:

@@ -65,7 +65,6 @@ RENDER_MAX = 64
 RENDER_PER_ORIGIN = 8
 BORDERLINE_HOLD_S = 60
 SKIPS_PER_SECOND = 5
-REPLY_ROUTE_TTL_S = 15 * 60
 REPLY_ROUTE_MAX = 256
 
 
@@ -210,6 +209,8 @@ class Hub:
         initial = store.state(root)
         self.last_owner = initial["speaker"], initial["muted"]
         self.last_devices = initial["devices"]
+        self.last_state = initial
+        self.next_storage_warning = {}
         self.next_prune = 0
         self.next_managed_voice = 0
         self.receipt_prune_pending = False
@@ -426,6 +427,10 @@ class Hub:
                 or not isinstance(thread, str) or not store.THREAD.fullmatch(thread)
                 or not isinstance(device, str) or not store.ID.fullmatch(device)):
             return
+        if not self.follow_spoken_origin:
+            return
+        from relay_writes import REPLY_ROUTES_FILE, REPLY_ROUTE_TTL_S, reply_route_key
+
         at = time.time() if now is None else now
         with self.lock:
             self.reply_routes[(origin, thread)] = (device, at)
@@ -436,6 +441,11 @@ class Hub:
             while len(self.reply_routes) > REPLY_ROUTE_MAX:
                 oldest = min(self.reply_routes, key=lambda k: self.reply_routes[k][1])
                 del self.reply_routes[oldest]
+            try:
+                store.write(self.root / REPLY_ROUTES_FILE, json.dumps(
+                    {reply_route_key(*key): route for key, route in self.reply_routes.items()}))
+            except OSError as exc:
+                self.storage_warning("reply routes", exc)
 
     def reply_route(self, origin, thread, state, now=None):
         """Return (device, transport) if follow_spoken_origin has a live, unmuted route."""
@@ -443,6 +453,8 @@ class Hub:
             return None
         if state.get("muted") or state.get("speaker") == "muted":
             return None
+        from relay_writes import REPLY_ROUTE_TTL_S
+
         at = time.time() if now is None else now
         with self.lock:
             entry = self.reply_routes.get((origin, thread))
@@ -568,6 +580,7 @@ class Hub:
                 self.last_owner = owner
                 self.emit("state", state)
             self.last_devices = state["devices"]
+            self.last_state = state
             return state
 
     def complete_playback(self, device, line, origin, thread, card_id=None):
@@ -611,14 +624,14 @@ class Hub:
     @contextmanager
     def subscribe(self, device=None, control_only=False):
         client = queue.Queue(128)
-        with self.lock:
-            self.clients[client] = device
-            if control_only:
-                self.control_clients.add(client)
-            elif device:
-                store.client_poll(self.root, device)
-            client.put(("state", dict(self.snapshot(False), you=device)))
         try:
+            with self.lock:
+                self.clients[client] = device
+                if control_only:
+                    self.control_clients.add(client)
+                elif device:
+                    store.client_poll(self.root, device)
+                client.put_nowait(("state", dict(self.snapshot(False), you=device)))
             yield client
         finally:
             with self.lock:
@@ -643,40 +656,54 @@ class Hub:
                 continue
             try:
                 record = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
-            if not isinstance(record, dict) or record.get("id") in done or record.get("to") != self.machine:
+            if not isinstance(record, dict) or record.get("to") != self.machine:
                 continue
-            done.append(record.get("id"))
-            result = talkback.handle(record, self.machine)
-            if not result or not store.GROUP_ID.fullmatch(str(result.get("id"))):
+            key = record.get("id")
+            if not isinstance(key, str) or not store.GROUP_ID.fullmatch(key) or key in done:
                 continue
+            done.append(key)
+            try:
+                result = talkback.handle(record, self.machine)
+                if result is None:
+                    continue
+                if not isinstance(result, dict) or result.get("id") != key:
+                    raise ValueError("invalid local delivery result")
+                encoded = json.dumps(result, allow_nan=False)
+            except Exception:
+                kind = "reply" if record.get("kind") in store.COMMANDS else "result"
+                result = dict(id=key, kind=kind, status="failed", detail="Local delivery failed")
+                encoded = json.dumps(result)
+                print("Local delivery adapter failed", file=sys.stderr)
             try:
                 from relay_client import enabled
+                verb = "reply" if result.get("kind") == "reply" else "result"
                 if enabled():
                     from relay_writes import dispatch
-                    verb = "reply" if result.get("kind") == "reply" else "result"
                     dispatch(self.root, self.machine, verb, result, local=True)
-                elif result.get("kind") == "reply":
-                    store.write(self.root / "replies" / (result["id"] + ".json"), json.dumps(result))
+                elif verb == "reply":
+                    store.write(self.root / "replies" / (key + ".json"), encoded)
                 else:
-                    store.talk(self.root, "result", json.dumps(result))
-            except (OSError, ValueError) as exc:
-                print(f"Local delivery: {exc}", file=sys.stderr)
+                    store.talk(self.root, verb, encoded)
+            except (OSError, ValueError, RecursionError):
+                print("Local delivery result could not be stored", file=sys.stderr)
 
     def accept(self, event):
-        from relay_writes import APP_REPLY, CAPTION_REPLY, POLICY_REPLY, REPLY_EVENTS
+        from relay_writes import APP_REPLY, CAPTION_REPLY, FOLLOW_REPLY, POLICY_REPLY, REPLY_EVENTS
 
         from ssh_spool import ordinary_reply
 
         app = caption = desktop = None
         envelope = event.get("hook_event_name")
-        if envelope in (APP_REPLY, CAPTION_REPLY, POLICY_REPLY, 'DesktopReply'):
-            target, speech = event.get("to"), event.get("speech")
+        if envelope == "PolicySpeech" and event.get("follow_origin") is True:
+            return  # The originating reply already produced its caption.
+        if envelope in (APP_REPLY, CAPTION_REPLY, FOLLOW_REPLY, POLICY_REPLY, 'DesktopReply'):
+            target, speech = event.get("to", ""), event.get("speech")
             at = event.get("_spooled_at")
             now = time.time()
             origin = speech.get("_origin") if isinstance(speech, dict) else None
-            if (not isinstance(target, str) or not store.ID.fullmatch(target)
+            if ((envelope != FOLLOW_REPLY and (not isinstance(target, str) or not store.ID.fullmatch(target)))
                     or not isinstance(origin, str) or not store.ID.fullmatch(origin)
                     or not ordinary_reply(speech)
                     or type(at) not in (float, int) or not now - 90 <= at <= now + 30):
@@ -689,7 +716,7 @@ class Hub:
                 app = target
             elif envelope == 'DesktopReply':
                 desktop = target
-            elif target != "policy":
+            elif envelope == POLICY_REPLY and target != "policy":
                 return
             event = dict(speech, _spooled_at=at)
         kind = event.get("hook_event_name")
@@ -725,7 +752,7 @@ class Hub:
             if isinstance(target, str) and store.ID.fullmatch(target):
                 desktop = target
         recipient = app or desktop or caption
-        state = self.changed() if recipient or event.get("_reply_line") else self.snapshot(False)
+        state = self.changed() if recipient or envelope == FOLLOW_REPLY or event.get("_reply_line") else self.snapshot(False)
         with self.lock:
             if kind == "Stop" or kind in ("PermissionRequest", "Notification") and (
                     speech_policy.classify(event) in ("permission", "question")):
@@ -734,7 +761,7 @@ class Hub:
                     self.key_updates.finish(local["origin"] if local else event.get("_origin", self.machine),
                                             local["thread"] if local else event.get("_thread") or event.get("session_id"),
                                             at)
-            if recipient is None and self.policy.accept(event, state, local):
+            if recipient is None and envelope != FOLLOW_REPLY and self.policy.accept(event, state, local):
                 return
         if kind == "MessageDisplay" and event.get("version") != 1:
             return
@@ -743,11 +770,11 @@ class Hub:
         if local:
             event = dict(event, _origin=local["origin"], _thread=local["thread"])
         ts = float(event.get("_spooled_at", time.time()))
-        if not caption and not recipient and not state["muted"] and -30 <= time.time() - ts <= 90:
+        if ordinary_reply(event) and recipient is None and -30 <= time.time() - ts <= 90:
             reply_origin = event.get("_origin") or self.machine
             reply_thread = event.get("_thread") or event.get("session_id")
             routed = self.reply_route(reply_origin, reply_thread, state)
-            if routed and routed[0] != state["speaker"]:
+            if routed and routed[0] != state["speaker"] and not (self.root / "policy-active").exists():
                 r_device, r_transport = routed
                 if r_transport == "app" and self.render_phone:
                     line = self.line(event, r_device, policy=True, targets=[r_device])
@@ -758,10 +785,17 @@ class Hub:
                     desktop_event = dict(event, _reply_line=key)
                     self.offer_wake_playback(r_device, key, len(speech_policy.event_text(event)))
                     store.append_event(self.root, dict(
-                        hook_event_name="PolicySpeech", targets=[r_device], speech=desktop_event,
+                        hook_event_name="PolicySpeech", targets=[r_device], speech=desktop_event, follow_origin=True,
                         line=key, headphones_only=False, priority=speech_policy.classify(event), replay=False))
                     self.emit("line", self.line(event, r_device, targets=[r_device]))
                     return
+        if envelope == FOLLOW_REPLY:
+            from relay_writes import ordinary_selection, queued_local_reply
+
+            with store.locked(self.root):
+                bound = queued_local_reply(self.root, ordinary_selection(self.root), event)
+                store.append_event(self.root, bound, already_locked=True)
+            return
         owner = caption or recipient or ("muted" if state["muted"] else state["speaker"])
         line = self.line(event, owner)
         if caption or (recipient and (state["muted"] or state["speaker"] != recipient
@@ -824,6 +858,12 @@ class Hub:
             self.render_deadline = time.monotonic() + 120
         self.pending.append((path, device_scope.public(line), 0))
 
+    def storage_warning(self, operation, exc):
+        now = time.monotonic()
+        if now >= self.next_storage_warning.get(operation, 0):
+            self.next_storage_warning[operation] = now + 60
+            print(f"Hub {operation}: {exc}", file=sys.stderr)
+
     def tick(self):
         if time.monotonic() >= self.next_managed_voice:
             import managed_voice
@@ -846,27 +886,37 @@ class Hub:
             self.approvals.sweep()
         except OSError:
             pass  # Audit storage failure must not interrupt existing hub services.
-        state = self.changed()
-        devices = state["devices"]
         with self.lock:
             try:
-                if self.policy.configured():
-                    self.policy.tick(self.snapshot(False))
-            except (OSError, ValueError) as exc:
-                self.policy.report_error(exc)
+                state = self.changed()
+            except OSError as exc:
+                self.storage_warning("state refresh", exc)
+                state = None
+            if state is not None:
+                try:
+                    if self.policy.configured():
+                        self.policy.tick(state)
+                except (OSError, ValueError) as exc:
+                    self.policy.report_error(exc)
+            devices = self.last_state["devices"] if state is None else state["devices"]
         self.inbox.tick(self.emit, devices)
         with self.lock:
-            try:
-                self.key_updates.tick(state)
-            except (OSError, ValueError) as exc:
-                self.key_updates.clear_phone_openings()
-                self.policy.report_error(exc)
+            if state is not None:
+                try:
+                    self.key_updates.tick(state)
+                except (OSError, ValueError) as exc:
+                    self.key_updates.clear_phone_openings()
+                    self.policy.report_error(exc)
             self._tick_renders()
         sweep_due = time.monotonic() >= self.next_prune
         if sweep_due:
-            hub_retention.sweep(self.root)
-            self.cards.prune()
-            self.next_prune = time.monotonic() + 10
+            try:
+                hub_retention.sweep(self.root)
+                self.cards.prune()
+            except OSError as exc:
+                self.storage_warning("retention", exc)
+            else:
+                self.next_prune = time.monotonic() + 10
         if sweep_due or self.receipt_prune_pending:
             try:
                 self.receipt_prune_pending = not self.receipts.prune()
@@ -938,7 +988,10 @@ class Hub:
         next_advertisement = 0
         for raw in records:
             if time.monotonic() >= next_advertisement:
-                (self.root / '.bound-hub-v1').touch(mode=0o600)
+                try:
+                    (self.root / '.bound-hub-v1').touch(mode=0o600)
+                except OSError as exc:
+                    self.storage_warning("advertisement", exc)
                 next_advertisement = time.monotonic() + 10
             if raw:
                 try:
@@ -949,9 +1002,8 @@ class Hub:
                     print(f"Skipping event: {exc}", file=sys.stderr)
             try:
                 self.tick()
-            except PermissionError:
-                # Windows can briefly deny reads during atomic file replacement.
-                continue
+            except OSError as exc:
+                self.storage_warning("tick", exc)
 
 
 def upload_timer(handler, kind):
@@ -1057,9 +1109,6 @@ class Handler(HTTPHandler):
             return t3_controls.error(self, 400, "invalid_input")
         route, match = hub_routes.find(self.command, target.path)
         relay = target.path.startswith("/v1/relay/")
-        self.rich_response = relay or (route is not None and route.endpoint in (
-            "approval", "secrets", "cards", "privacy", "delivery_receipt", "thread_access",
-            "thread_dictate", "thread_message"))
         if relay:
             entry = authorized(self.hub.root, self.headers.get("Authorization", ""))
             self.control_only = bool(entry and entry.get("form") in device_scope.DESKTOP)
@@ -1104,7 +1153,6 @@ class Handler(HTTPHandler):
         return receipts.fingerprints(token, key, self.path, self.headers, raw)
 
     def begin_receipt(self, target, limits):
-        self.rich_response = True
         fields = self.headers.get_all(receipts.HEADER)
         if len(fields) != 1 or not receipts.valid(receipts.KEY, fields[0]):
             t3_controls.error(self, 400, "invalid_idempotency_key")
@@ -1112,7 +1160,10 @@ class Handler(HTTPHandler):
         path = target.path
         item = receipts.action(path, {}, **limits)
         cap = item[1] if item else 16384  # /v1/t3/action is classified by its existing JSON action.
-        raw = rich_cards.read_bounded(self, cap)
+        if item and item[0].startswith("approval_"):
+            raw = rich_cards.read_bounded(self, cap, oversized=True)
+        else:
+            raw = rich_cards.read_bounded(self, cap)
         timer = getattr(self, "_upload_timer", None)
         if isinstance(timer, voice_timing.Upload):
             timer.body_read(raw)
@@ -1153,7 +1204,6 @@ class Handler(HTTPHandler):
         return False
 
     def delivery_receipt(self):
-        self.rich_response = True
         url = urlsplit(self.path)
         if url.query or url.fragment:
             return t3_controls.error(self, 400, "invalid_input")
@@ -1721,7 +1771,6 @@ class Handler(HTTPHandler):
 
     def thread(self, *, selected=False):
         """Read a session on its owning machine, subject to the same scope for history and selection."""
-        self.rich_response = True
         params = parse_qs(urlsplit(self.path).query, keep_blank_values=selected)
         query = {k: v[-1] for k, v in params.items()}
         if selected:
@@ -1822,7 +1871,6 @@ class Handler(HTTPHandler):
 
         GET /v1/threads?origin=<id>&limit=<n>&archived=<active|archived|all>&cursor=<opaque>
         """
-        self.rich_response = True
         from inbox_t3 import INVENTORY_MAX
         params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         query = {key: value[-1] for key, value in params.items()}

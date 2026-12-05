@@ -21,8 +21,6 @@ Two production-timing defects are pinned down:
 """
 from unittest.mock import Mock
 
-import pytest
-
 from desktop.windows import thread_presenter, threads
 from desktop.windows.backend import BackendError
 from desktop.windows.delivery import DeliveryResult
@@ -335,3 +333,17 @@ def test_access_note_reports_readiness_and_failures():
     broken.thread_access = Mock(side_effect=BackendError("gone"))
     assert thread_presenter.access_note(broken, "laptop", "t-1") == \
         "This thread's access could not be checked."
+
+
+def test_hidden_thread_cancels_polling_and_refreshes_when_mapped_again():
+    backend = ScriptedBackend([{"role": "user", "text": "first"}])
+    renders, scheduler, submitter = [], FakeScheduler(), FakeSubmitter()
+    refresher = _refresher(backend, renders, lambda: True, scheduler, submitter)
+    refresher.start(immediate=True)
+    refresher.pause()
+    refresher.refresh_now()
+    assert scheduler.cancelled and len(submitter.calls) == 1
+    submitter.complete(0)
+    assert len(submitter.calls) == 1
+    refresher.start(immediate=True)
+    assert len(submitter.calls) == 2

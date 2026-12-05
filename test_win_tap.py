@@ -30,7 +30,7 @@ def test_root_pids_deduplicates_parent_child_process_trees(monkeypatch):
         types.SimpleNamespace(info={"pid": 300, "ppid": 200}),   # browser audio utility child
         types.SimpleNamespace(info={"pid": 500, "ppid": 4}),     # standalone music player
     ]
-    import psutil
+    psutil = pytest.importorskip("psutil")
 
     monkeypatch.setattr(psutil, "process_iter", lambda _attrs: fake_procs)
     grouped = win_tap.root_pids_for_sessions({100, 300, 500})
@@ -101,6 +101,119 @@ def test_ducker_recognizes_near_mute_for_crash_recovery():
     assert ducker._at_ducked_level(0.005, 1.0) is True
     assert ducker._at_ducked_level(0.80 * 0.005, 0.80) is True
     assert ducker._at_ducked_level(0.90, 1.0) is False
+
+
+class _Vol:
+    def __init__(self, level):
+        self.level = level
+
+    def GetMasterVolume(self):
+        return self.level
+
+    def SetMasterVolume(self, level, _ctx):
+        self.level = float(level)
+
+    def GetMute(self):
+        return False
+
+
+def _ducker_rig(tmp_path, monkeypatch, sessions):
+    import speaker
+
+    monkeypatch.setattr(speaker, "LEDGER", str(tmp_path / "duck_ledger.json"))
+    monkeypatch.setattr(speaker, "NORMALS", str(tmp_path / "duck_normals.json"))
+    monkeypatch.setattr(speaker, "LOG", str(tmp_path / "hearwire-speaker.log"))
+    monkeypatch.setattr(speaker.Ducker, "_audio_available", lambda self: True)
+    monkeypatch.setattr(speaker.Ducker, "_sessions", lambda self: list(sessions))
+
+    def all_sessions(self):
+        self._enumerated_endpoints = {"default"}
+        return list(sessions)
+
+    monkeypatch.setattr(speaker.Ducker, "_all_sessions", all_sessions)
+    return speaker
+
+
+def _music_session(level):
+    return types.SimpleNamespace(ProcessId=4242, Process=types.SimpleNamespace(pid=4242, name=lambda: "music.exe"),
+                                 SimpleAudioVolume=_Vol(level), InstanceIdentifier="music#1",
+                                 Identifier="music", _duck_endpoint_id="default")
+
+
+def test_crash_at_custom_mix_factor_repairs_with_default_factor(tmp_path, monkeypatch):
+    """Ducked at a 20% Sound mix level, then a crash: the next speaker (default 0.35) must still restore."""
+    import json
+
+    session = _music_session(0.8)
+    speaker = _ducker_rig(tmp_path, monkeypatch, [session])
+    ducker = speaker.Ducker(0.2, repair=False)
+    ducker.hold()
+    assert session.SimpleAudioVolume.level == pytest.approx(0.16)
+    ledger = json.loads((tmp_path / "duck_ledger.json").read_text())
+    assert ledger["apps"]["music.exe"]["factor"] == pytest.approx(0.2)
+
+    # crash: in-memory hold is lost; a fresh process repairs at the default factor
+    fresh = speaker.Ducker(0.35, repair=False)
+    changed = fresh.repair()
+    assert changed and session.SimpleAudioVolume.level == pytest.approx(0.8)
+    assert not (tmp_path / "duck_ledger.json").exists()
+
+
+def test_stale_hold_recognizes_ledger_factor(tmp_path, monkeypatch):
+    """hold() must not adopt a stale 20% duck as the new normal when the ledger says it ducked at 0.2."""
+    session = _music_session(0.8)
+    speaker = _ducker_rig(tmp_path, monkeypatch, [session])
+    speaker.Ducker(0.2, repair=False).hold()
+    session.SimpleAudioVolume.SetMasterVolume(0.16, None)
+    monkeypatch.setattr(speaker.Ducker, "repair", lambda self, *a, **k: [])   # repair could not run
+    nxt = speaker.Ducker(0.35, repair=False)
+    nxt.hold()
+    assert "music.exe" not in nxt.held       # left for repair, not ratcheted down to 0.16 * 0.35
+
+
+def test_mid_reply_normal_is_persisted_to_ledger(tmp_path, monkeypatch):
+    import json
+
+    session = _music_session(0.5)
+    speaker = _ducker_rig(tmp_path, monkeypatch, [session])
+    ducker = speaker.Ducker(0.35, repair=False)
+    ducker.hold()
+    key = next(iter(ducker.held["music.exe"]["sessions"]))
+    ducker.held["music.exe"]["sessions"][key] = 0.9      # what the win_tap worker adopts mid-reply
+    assert win_tap._persist_held(ducker, lambda _m: None) is True
+    ledger = json.loads((tmp_path / "duck_ledger.json").read_text())
+    assert ledger["apps"]["music.exe"]["sessions"][key] == pytest.approx(0.9)
+
+
+def test_abandon_restores_near_muted_sessions_to_plain_duck(tmp_path):
+    muffler = win_tap.WinTapMuffler(tmp_path)
+    vol = _Vol(0.8 * win_tap.NEAR_MUTE)
+    other = _Vol(0.05)                     # a session the user lowered: not near-muted, left alone
+    s_held, s_other = object(), object()
+
+    class FakeDucker:
+        factor = 0.2
+        held = {"music.exe": {"normal": 0.8, "sessions": {"ep|m": 0.8, "ep|o": 0.5}}}
+
+        def _sessions(self):
+            return [s_held, s_other]
+
+        def _app(self, s):
+            return "music.exe"
+
+        def _session_key(self, s):
+            return "ep|m" if s is s_held else "ep|o"
+
+    s_held = types.SimpleNamespace(SimpleAudioVolume=vol)
+    s_other = types.SimpleNamespace(SimpleAudioVolume=other)
+    alive = types.SimpleNamespace(is_alive=lambda: True)
+    muffler._thread = alive
+    muffler._done_ev.set()
+    muffler.abandon(FakeDucker())
+    assert muffler._stop_ev.is_set() and muffler._abandon_ev.is_set()
+    assert muffler._thread is None
+    assert vol.level == pytest.approx(0.16)
+    assert other.level == pytest.approx(0.05)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows WASAPI Process Loopback only")

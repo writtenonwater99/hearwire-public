@@ -39,7 +39,9 @@ def test_local_recognizer_and_verifier_reuse_during_overlapping_requests(monkeyp
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert len(list(pool.map(local.utterance, [wav, wav]))) == 2
-    decoder_factory.assert_called_once_with("small.en", "en", False)
+    decoder_factory.assert_called_once()
+    # model, language, detection; the decoding options (temperature, device, ...) are keyword-only
+    assert decoder_factory.call_args.args == ("small.en", "en", False)
     verifier_factory.assert_called_once_with(tmp_path)
 
     decoder.transcribe_for_review.side_effect = None

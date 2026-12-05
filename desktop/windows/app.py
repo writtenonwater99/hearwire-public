@@ -1,6 +1,5 @@
 """Optional Windows tray client. The installed Hearwire checkout owns the relay and speaker."""
 import argparse
-import atexit
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -396,7 +395,9 @@ class App:
         self.cancel_talk()
         self.clear_thread_state()
         self.stop_preview()
-        self.backend.interrupt_events()
+        if isinstance(self.backend, RemoteBackend):
+            self.backend.shutdown()
+            self.backend.close_voice()
         self.stop_recipient_watch()
         for field in ("local_timer", "playback_timer"):
             timer = getattr(self, field)
@@ -561,6 +562,10 @@ class App:
             # not stay stuck on the cached "Hub unavailable" error.
             if "threads" in self.windows:
                 self.windows["threads"].refresh_threads()
+            self.refresh_open_inbox()
+            refresh_approvals = getattr(self.windows.get("approvals"), "refresh_approvals", None)
+            if refresh_approvals is not None:
+                refresh_approvals()
         if reconnected and self.talk.delivery_phase == "unknown":
             self.delivery_changed("unknown")
         self.icon()
@@ -663,6 +668,8 @@ class App:
         elif kind == "desktop.counts":
             self.counts = data
             self.tray.refresh_top()
+        if kind in ("session", "sessions", "needs", "finished", "approval", "desktop.counts"):
+            self.refresh_open_inbox()
         if kind != "window" or "confirm" not in self.windows:
             self.talk.event(kind, data)
         self.schedule_tick()
@@ -1444,6 +1451,12 @@ class App:
         self.tray.refresh_top()
         self.refresh_recipients(force=True)
 
+    def refresh_open_inbox(self):
+        for key in ("attention_threads", "snoozed_threads"):
+            refresh = getattr(self.windows.get(key), "refresh_inbox", None)
+            if refresh is not None:
+                refresh()
+
     def note_approval_event(self, data):
         if not isinstance(data, dict):
             return
@@ -1493,11 +1506,15 @@ class App:
 
         def loaded(payload):
             self._approvals_loading = False
+            self.desktop_approve_enabled = False
             if isinstance(payload, dict) and isinstance(payload.get("requests"), list):
                 self.approval_requests = tuple(r for r in payload["requests"] if isinstance(r, dict))
                 self.desktop_approve_enabled = payload.get("desktop_approve") is True
             else:
                 self.approval_requests = ()
+            badge = getattr(self.windows.get("attention_threads"), "refresh_approvals", None)
+            if badge is not None:
+                badge()
             if self.tray.popup is not None:
                 self.tray.refresh_top()
 
@@ -1640,7 +1657,9 @@ class App:
         if key in ("pairing", "pair_phone", "threads", "thread", "new_thread", "thread_questions",
                    "snoozed_threads", "attention_threads") and not theme.forms_styled:
             theme.style_forms()
-        height = max(theme.px(48), self.tray.panel_limits()[1] - theme.px(166 if key == "confirm" else 100))
+        def height():
+            return max(theme.px(48), self.tray.panel_limits()[1] - theme.px(166 if key == "confirm" else 100))
+
         use_scroll = scroll if manual_scroll else key != "notice"
         return Dialog(window, theme, title, scroll_height=height if use_scroll else None,
                       fixed_height=workspace, before_menu=self.pause_auto_send)
@@ -1654,6 +1673,8 @@ class App:
             self.confirm_parent = None
         window = self.windows.pop(key, None)
         if window:
+            if key == "pairing" and (pending_backend := getattr(window, "pending_backend", None)) is not None:
+                pending_backend.shutdown()
             if key == "echo":
                 self.shortcut_arm = None
                 self.talk.pause_auto_send()
@@ -2537,10 +2558,11 @@ class App:
         self.stop_preview()
         self.clear_thread_state()
         self.stop.set()
-        if self.backend:
+        if isinstance(self.backend, RemoteBackend) and self.backend is not backend:
+            self.backend.shutdown()
+            self.backend.close_voice()
+        elif self.backend:
             self.backend.interrupt_events()
-            if isinstance(self.backend, RemoteBackend) and self.backend is not backend:
-                self.backend.close_voice()
         if self.local_timer is not None:
             self.root.after_cancel(self.local_timer)
             self.local_timer = None
@@ -2882,6 +2904,7 @@ class App:
             preferences.pop("hub_url", None)
             preferences.pop("voice_display_name", None)
             backend = make_backend(preferences, token, self.device, self.local_root)
+            window.pending_backend = backend
             setup.theme.control_state(button, "disabled")
             status.configure(text=f"Testing {url}…")
 
@@ -2896,6 +2919,7 @@ class App:
                     failed(exc)
                     return
                 self.legacy_review = None   # the new pairing replaced the earlier envelope
+                window.pending_backend = None
                 self.activate(preferences, backend, device)
                 self.snapshot(state)
                 self.dismiss("pairing")
@@ -2903,6 +2927,7 @@ class App:
 
             def failed(exc):
                 if self.windows.get("pairing") is window:
+                    window.pending_backend = None
                     setup.theme.control_state(button, "normal")
                     status.configure(text=str(exc) if isinstance(exc, BackendError) else "Could not save or test pairing.")
 
@@ -3280,7 +3305,12 @@ class App:
 
     def clear_thread_state(self):
         """Drop every thread window and its scoped state after a pairing change."""
-        for key in ("thread_questions", "thread", "new_thread", "snoozed_threads", "attention_threads", "threads"):
+        self.approval_requests = ()
+        self.desktop_approve_enabled = self._approvals_loading = False
+        self.session_delegates = self.attention_delegates = set()
+        self.counts = {}
+        for key in ("thread_questions", "thread", "new_thread", "snoozed_threads", "attention_threads", "threads",
+                    "approvals"):
             self.dismiss(key)
         self.thread_recents = None
         self.thread_recents_error = ""
@@ -4106,8 +4136,13 @@ class App:
             if self.preview is not None:
                 self.preview.close()
             self.stop.set()
-            if self.backend:
+            if isinstance(self.backend, RemoteBackend):
+                self.backend.shutdown()
+            elif self.backend:
                 self.backend.interrupt_events()
+            pairing_backend = getattr(self.windows.get("pairing"), "pending_backend", None)
+            if pairing_backend is not None:
+                pairing_backend.shutdown()
             if self.wake:
                 self.wake.close()
         finally:
@@ -4172,6 +4207,7 @@ def main(argv=None):
     app = None
     root = None
     failed = False
+    close_profile = None
     try:
         if args.smoke_test:
             from .smoke import check
@@ -4190,9 +4226,7 @@ def main(argv=None):
             finally:
                 release()
 
-        # Registered before the message loop and shell, so their atexit teardown runs first.
-        # Keep another instance from reopening the profile's trace until it is closed.
-        atexit.register(close_profile)
+        # Release the profile after closing its trace and tray, before Python waits on executor threads.
         clear_old_records(config)
         fatal_trace.open()
         if fatal_trace.previous:
@@ -4276,7 +4310,9 @@ def main(argv=None):
             errors.record("shutdown", exc)
         finally:
             try:
-                if args.smoke_test:
+                if close_profile is not None:
+                    close_profile()
+                elif args.smoke_test:
                     fatal_trace.close()
             finally:
                 threading.excepthook = previous_thread_hook

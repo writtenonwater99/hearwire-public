@@ -794,7 +794,6 @@ def dispatch(h):
     relay = url.path.startswith("/v1/relay/")
     if not relay and not (url.path == "/v1/cards" or url.path.startswith(("/v1/cards/", "/v1/assets/"))):
         return False
-    h.rich_response = True
     try:
         query = parse_qs(url.query, keep_blank_values=True)
         if relay:

@@ -1,21 +1,26 @@
 """Parity regression tests for the Windows tray polish (Mac Builds 20-34 & iOS Builds 34-36)."""
 import base64
+import sys
 from unittest.mock import Mock
 import uuid
 
-from desktop.windows import (
-    backend,
-    brand_icons,
-    captions,
-    loop,
-    markdown_view,
-    playback_meter,
-    portrait_motion,
-    theme,
-    threads,
-    tray,
-    voice_settings,
-)
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Requires Windows tray modules")
+if sys.platform == "win32":
+    from desktop.windows import (
+        backend,
+        brand_icons,
+        captions,
+        loop,
+        markdown_view,
+        playback_meter,
+        portrait_motion,
+        theme,
+        threads,
+        tray,
+        voice_settings,
+    )
 
 
 def test_brand_and_os_icons_resolve_and_render_png():
@@ -204,7 +209,7 @@ def test_remote_backend_t3_inbox_approvals_and_route_hint_contracts():
     }
 
     # /v1/t3/photo single vs multi
-    client._json = Mock(return_value={"ok": True})
+    client._json = Mock(return_value=backend.DeliveryReply({"ok": True}, 200))
     client.t3_photo("hub", "t-1", ["AAAA"], caption="one", attempt=attempt)
     assert "image" in client._json.call_args[0][1] and "images" not in client._json.call_args[0][1]
     client.t3_photo("hub", "t-1", ["AAAA", "BBBB"], caption="two", attempt=attempt)
@@ -228,10 +233,10 @@ def test_remote_backend_t3_inbox_approvals_and_route_hint_contracts():
         "/v1/inbox/pin",
         {"origin": "hub", "thread": "t-1", "pinned": True, "confirmed": True},
     )
-    client.inbox_settle("hub", "t-1", True)
+    client.inbox_settle("hub", "t-1", False)
     assert client._json.call_args[0] == (
         "/v1/inbox/settle",
-        {"origin": "hub", "thread": "t-1", "confirmed": True},
+        {"origin": "hub", "thread": "t-1", "settled": False, "confirmed": True},
     )
 
     # Approvals list + decision

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from queue import Empty
+import shutil
 import time
 from types import SimpleNamespace
 
@@ -56,7 +57,8 @@ def test_every_registered_route_has_a_desktop_policy(monkeypatch):
         found, match = policy.find(route.method, path)
         assert found is route
         assert route.method in methods
-        assert route.desktop in {policy.ALLOW, policy.SCOPED, policy.OWN, policy.REFUSE, policy.VOICE_SETTINGS}
+        gated = {policy.VOICE_SETTINGS, *filter(None, (getattr(policy, "PHONE_PAIRING", None),))}
+        assert route.desktop in {policy.ALLOW, policy.SCOPED, policy.OWN, policy.REFUSE, *gated}
         if route.desktop in (policy.SCOPED, policy.OWN):
             assert route.origin in policy.ORIGIN_CHECKS
         else:
@@ -65,8 +67,12 @@ def test_every_registered_route_has_a_desktop_policy(monkeypatch):
         if route.endpoint not in ("cards", "inbox", "t3", "approval", "secrets", "privacy"):
             assert callable(getattr(hub.Handler, route.endpoint))
         handler = SimpleNamespace(control_only=True, device="laptop", body=lambda _: {"origin": "laptop"})
-        assert policy.permits(handler, route, match, "origin=laptop") == (
-            route.desktop not in {policy.REFUSE, policy.VOICE_SETTINGS})
+        if route.desktop in gated - {policy.VOICE_SETTINGS}:
+            # decided per device by its own module (phone pairing); only the type is fixed here
+            assert isinstance(policy.permits(handler, route, match, "origin=laptop"), bool)
+        else:
+            assert policy.permits(handler, route, match, "origin=laptop") == (
+                route.desktop not in {policy.REFUSE, policy.VOICE_SETTINGS})
         if route.desktop == policy.VOICE_SETTINGS:
             cfg["desktop_voice_settings"] = ["laptop"]
             assert policy.permits(handler, route, match, "origin=laptop")
@@ -423,6 +429,13 @@ def test_voice_overrides_accept_agent_ids_from_hub_listings(form, tray, api, tmp
     service = tray.hub
     picker = "/v1/voices"
     (tmp_path / "sessions.jsonl").write_text("")
+    # The fixture seeds sessions in both the legacy log and the thread registry; start empty.
+    registry = tmp_path / "thread-registry"
+    if registry.is_dir():
+        shutil.rmtree(registry)
+    with service.inbox.lock:
+        service.inbox.records.clear()             # the hub already imported them from the registry
+        service.inbox.next_scan = 0
     assert json.load(request("GET", "/v1/sessions"))["sessions"] == []
 
     def machine(prefix):

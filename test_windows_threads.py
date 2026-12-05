@@ -270,7 +270,7 @@ def test_start_payload_uses_the_catalog_and_explains_what_is_missing():
 # --- authenticated hub: two same-titled threads, one delivery to A, zero to B ---
 
 def _same_title_sessions(tmp_path, now):
-    (tmp_path / "sessions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in [
+    store.write(tmp_path / "sessions.jsonl", "".join(json.dumps(row) + "\n" for row in [
         dict(origin="laptop", thread="t-1", at=now - 30, title="Refactor the auth flow", agent="codex", t3=True),
         dict(origin="mac", thread="t-2", at=now - 600, title="Refactor the auth flow", agent="claude", t3=True),
     ]))
@@ -278,8 +278,13 @@ def _same_title_sessions(tmp_path, now):
 
 def test_two_same_titled_threads_deliver_to_the_requested_recipient_only(tray, tmp_path, monkeypatch):
     monkeypatch.setattr(store, "SEND_WAIT_S", 0.1)
-    tray.settings["desktop_cross_machine"] = ["laptop"]
-    _same_title_sessions(tmp_path, time.time())
+    monkeypatch.setitem(tray.settings, "desktop_cross_machine", ["laptop"])
+    # The tray fixture seeds a different session list before the running hub scans it.
+    # Reset the scan deadline so assertions never observe that earlier inbox snapshot.
+    with tray.hub.inbox.lock:
+        _same_title_sessions(tmp_path, time.time())
+        tray.hub.inbox.next_scan = 0
+        tray.hub.inbox.refresh(store.state(tmp_path)["devices"])
     cards = json.load(tray("GET", "/v1/sessions"))["sessions"]
     assert {card["name"] for card in cards} == {"Refactor the auth flow"}
     assert len({(card["origin"], card["thread"]) for card in cards}) == 2
@@ -344,3 +349,58 @@ def test_new_windows_control_glyphs_render_png():
         data = control_glyphs.glyph_png(name, 19, "#F3F4F6")
         assert data.startswith(b"\x89PNG\r\n\x1a\n")
 
+
+
+def test_photo_composer_keeps_caption_attachments_and_attempt_until_confirmed(monkeypatch):
+    from types import SimpleNamespace
+
+    from desktop.windows import markdown_view
+    from desktop.windows.thread_pages import ComposerRow
+
+    client = backend.RemoteBackend("https://hub.test", "fixture")
+    client._json = Mock(side_effect=[
+        backend.DeliveryReply({"code": "write_refused"}, 409),
+        backend.DeliveryReply({"code": "photo_unconfirmed"}, 409),
+        backend.DeliveryReply({"ok": True}, 200),
+    ])
+    monkeypatch.setattr(markdown_view, "compress_photos_for_t3", lambda _photos: ["fixture-jpeg"])
+
+    def submit(_pool, send, done, failed):
+        try:
+            reply = send()
+        except backend.BackendError as exc:
+            failed(exc)
+        else:
+            done(reply)
+
+    composer = ComposerRow.__new__(ComposerRow)
+    composer.origin, composer.thread = "pc", "target"
+    composer.controller = SimpleNamespace(backend=client, reachable=True, control=object(), submit=submit)
+    composer.busy = composer.access_denied = False
+    photo = ("fixture.jpg", object(), object())
+    composer.photos = [photo]
+    composer.photo_attempt = None
+    composer.entry = Mock()
+    composer.entry.get.return_value = "My caption"
+    composer.presenter = SimpleNamespace(revision=1)
+    composer.draft_value = Mock()
+    composer.send_button = Mock()
+    composer._render_photos = Mock()
+    composer._notice = Mock()
+    composer._alive = lambda: True
+    composer.on_outcome = Mock()
+
+    composer.send_clicked()
+    attempt = composer.photo_attempt
+    composer._notice.assert_called_with("The thread refused the photo send.")
+    assert attempt and composer.photos == [photo]
+    composer.send_clicked()
+    assert composer.photo_attempt == attempt and composer.photos == [photo]
+    composer.draft_value.set.assert_not_called()
+    composer.on_outcome.assert_not_called()
+
+    composer.send_clicked()
+    assert composer.photo_attempt is None and not composer.photos
+    composer.draft_value.set.assert_called_once_with("")
+    composer.on_outcome.assert_called_once()
+    assert [call.args[1]["attempt"] for call in client._json.call_args_list] == [attempt] * 3

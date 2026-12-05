@@ -12,7 +12,7 @@ destination and view-lifetime guard.
 from tkinter import ttk
 
 from . import thread_presenter, threads
-from .backend import BackendError, THREAD_HISTORY_LIMIT
+from .backend import BackendError, RemoteBackend, ScopeError, THREAD_HISTORY_LIMIT
 
 
 def _alive(controller, key, dialog):
@@ -35,19 +35,6 @@ def _return_invokes(button):
 
     button.bind("<Return>", invoke)
     return button
-
-
-def _refit(controller, dialog):
-    """Re-measure non-fixed pages after async data loads; fixed workspaces stay locked."""
-    if getattr(dialog, "fixed_height", False):
-        return
-    try:
-        dialog.body.update_idletasks()
-        pages = getattr(getattr(controller, "tray", None), "pages", None)
-        if pages is not None:
-            pages.schedule()
-    except Exception:
-        pass
 
 
 def _trim_px(text, max_px, face, *, keep_tail=""):
@@ -522,23 +509,6 @@ def thread_card(dialog, parent, command):
     return control
 
 
-def fit_thread_rows(dialog, frame, buttons):
-    """Repaint cards cleanly on width or theme changes."""
-    def fit(_event=None):
-        for button in buttons.values():
-            paint = getattr(button, "update_card", None)
-            if paint is None:
-                continue
-            for child in button.winfo_children():
-                redraw = getattr(child, "update_glass_ground", None)
-                if redraw is not None:
-                    redraw()
-
-    frame.bind("<Configure>", fit, add="+")
-    frame.bind("<<ThemeChanged>>", fit, add="+")
-    return fit
-
-
 def open_threads(controller):
     """Open the searchable recent-thread list from the tray's Threads entry.
 
@@ -927,13 +897,14 @@ def _apply_transcript_tags(read, transcript):
 def open_thread(controller, origin, thread, *, session=None, back_to=None):
     """Open one thread's history, Markdown/photo viewer, T3 controls, and text/photo composer."""
     import time
-    from tkinter import StringVar
+    from tkinter import StringVar, Toplevel
 
     controller.thread_selection = (origin, thread)
     key = "thread"
     backend = controller.backend          # capture the paired backend on entry
     surface = [None]
     displayed = None
+    scope_denied = False
     refresher = [None]
     replay = [None]
     pill = [None]
@@ -943,6 +914,8 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
     image_cache = {}
     detail_state = {
         "pinned": bool(session.get("pinned")) if isinstance(session, dict) else False,
+        "settled": isinstance(session, dict) and session.get("settled") is True,
+        "settled_changed": False,
         "archived": bool(session.get("archived")) if isinstance(session, dict) else False,
         "actions": [],
         "status": session.get("phase") or "" if isinstance(session, dict) else "",
@@ -1088,17 +1061,18 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
             action_note.pack_forget()
 
     def _run_thread_mutation(fn, ok_msg, *, after_ok=None):
-        if backend is None:
+        if backend is None or not alive() or scope_denied:
             return
         _show_action_note("Working…")
 
         def ok(res):
-            if not alive():
+            if not alive() or scope_denied:
                 return
             _show_action_note(ok_msg)
             if after_ok is not None:
                 after_ok(res)
             refresh_after_send()
+            controller.refresh_open_inbox()
 
         def err(exc):
             if not alive():
@@ -1109,7 +1083,7 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
         controller.submit(controller.control, fn, ok, err, show_scope_notice=False)
 
     def _stop_clicked():
-        if not alive() or backend is None:
+        if not alive() or scope_denied or backend is None:
             return
         controller.ask(
             dialog.window,
@@ -1161,7 +1135,7 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
     rename_entry.bind("<Escape>", lambda _e: (_close_rename(), "break")[1])
 
     def _show_more_menu():
-        if not alive() or backend is None:
+        if not alive() or scope_denied or backend is None:
             return
         entries = []
         pinned = detail_state["pinned"]
@@ -1177,11 +1151,17 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
                 ),
             ))
         if hasattr(backend, "inbox_settle"):
+            settled = detail_state["settled"]
+
+            def update_settled(_reply):
+                detail_state.update(settled=not settled, settled_changed=True)
+
             entries.append((
-                "Settle",
+                "Unsettle" if settled else "Settle",
                 lambda: _run_thread_mutation(
-                    lambda: backend.inbox_settle(origin, thread, True),
-                    "Settled.",
+                    lambda: backend.inbox_settle(origin, thread, not settled),
+                    "Unsettled." if settled else "Settled.",
+                    after_ok=update_settled,
                 ),
             ))
         if hasattr(backend, "inbox_snooze"):
@@ -1307,16 +1287,24 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
             insert_rich_transcript(
                 read, transcript, dialog,
                 controller=controller, origin=origin, thread=thread,
-                image_cache=image_cache, on_subagent_click=open_subagent,
+                image_cache=image_cache, on_subagent_click=open_subagent, on_scope_error=show_unavailable,
             )
         else:
             read.insert("1.0", transcript.body)
             _apply_transcript_tags(read, transcript)
 
     def apply_transcript(transcript):
-        nonlocal displayed
+        nonlocal displayed, scope_denied
         if not alive():
             return
+        if scope_denied:
+            scope_denied = False
+            composer.set_access_denied(False)
+            for button in (questions, stop_button, more_button):
+                button.configure(state="normal")
+            controller.thread_replay = replay[0]
+            replay[0].load()
+            refresh_activity_now()
         body = transcript.body
         read = surface[0]
         if read is None:
@@ -1364,19 +1352,47 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
             refresher[0].refresh_now()
 
     def show_unavailable(exc):
-        if not alive() or loaded[0]:
+        nonlocal displayed, scope_denied
+        denied = isinstance(exc, ScopeError)
+        if not alive() or (loaded[0] or scope_denied) and not denied:
             return
-        note = str(exc) if isinstance(exc, BackendError) and getattr(exc, "args", None) else (
-            "This thread is unavailable on this PC.")
-        error_label.configure(text=note)
-        if not error_label.winfo_manager():
-            error_label.pack(fill="x", anchor="w", pady=(dialog.px(2), 0), after=heading)
         read = surface[0]
         if read is not None:
             read.configure(state="normal")
             read.delete("1.0", "end")
             read.configure(state="disabled")
             read.accessible_name = ""
+        if denied and not scope_denied:
+            scope_denied = True
+            loaded[0] = False
+            displayed = None
+            image_cache.clear()
+            if read is not None and hasattr(read, "_hw_images"):
+                for child in read.winfo_children():
+                    child.destroy()
+                read._hw_images.clear()
+            reached_bottom()
+            clear_activity()
+            for child in dialog.window.winfo_children():
+                if isinstance(child, Toplevel):
+                    child.destroy()
+            controller.thread_scroll.pop((origin, thread), None)
+            composer.set_access_denied(True)
+            replay[0].close()
+            replay[0].clip = None
+            replay_note.pack_forget()
+            action_note.pack_forget()
+            composer._notice("")
+            status_badge.pack_forget()
+            _close_rename()
+            for button in (questions, stop_button, more_button, replay_button):
+                button.configure(state="disabled")
+
+        note = str(exc) if isinstance(exc, BackendError) and getattr(exc, "args", None) else (
+            "This thread is unavailable on this PC.")
+        error_label.configure(text=note)
+        if not error_label.winfo_manager():
+            error_label.pack(fill="x", anchor="w", pady=(dialog.px(2), 0), after=heading)
         if retry[0] is None:
             retry[0] = ttk.Button(dialog.body, text="Retry", command=retry_now)
             _return_invokes(retry[0])
@@ -1392,12 +1408,31 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
             backend, origin, thread,
             schedule=lambda delay, fn: controller.root.after(int(delay * 1000), fn),
             cancel=controller.root.after_cancel,
-            submit=lambda fn, ok, fail: controller.submit(controller.readers, fn, ok, fail),
+            submit=lambda fn, ok, fail: controller.submit(controller.readers, fn, ok, fail, show_scope_notice=False),
             alive=alive,
             render=set_history,
             on_error=show_unavailable,
         )
         refresher[0].start(immediate=True)
+
+        dialog.window.resume_thread_refresh = lambda: refresher[0].start(immediate=True)
+        dialog.window.pause_thread_refresh = refresher[0].pause
+
+        def mapped(event):
+            if event.widget is dialog.window:
+                dialog.window.resume_thread_refresh()
+
+        def unmapped(event):
+            if event.widget is dialog.window:
+                refresher[0].pause()
+
+        def destroyed(event):
+            if event.widget is dialog.window:
+                refresher[0].stop()
+
+        dialog.window.bind("<Map>", mapped, add="+")
+        dialog.window.bind("<Unmap>", unmapped, add="+")
+        dialog.window.bind("<Destroy>", destroyed, add="+")
 
     def refresh_after_send():
         if refresher[0] is not None:
@@ -1434,7 +1469,8 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
     bottom = ttk.Frame(dialog.body)
     bottom.pack(side="bottom", fill="x", before=read.master)
 
-    replay[0] = ReplayControl(dialog, controller, backend, origin, thread, alive, replay_button, replay_note)
+    replay[0] = ReplayControl(dialog, controller, backend, origin, thread,
+                              lambda: alive() and not scope_denied, replay_button, replay_note)
 
     composer_ref = [None]
 
@@ -1479,10 +1515,10 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
         if composer_ref[0] is not None:
             composer_ref[0].set_t3_actions(actions)
 
-    set_history, toggle_activity, refresh_activity_now = _activity_section(
+    set_history, toggle_activity, refresh_activity_now, clear_activity = _activity_section(
         dialog, controller, origin, thread, apply_transcript,
         parent=bottom, reveal=reveal_activity,
-        on_subagent_click=open_subagent, on_detail=on_t3_detail,
+        on_subagent_click=open_subagent, on_detail=on_t3_detail, permitted=lambda: not scope_denied,
     )
     composer = ComposerRow(dialog, controller, origin, thread, session=session,
                            on_outcome=refresh_after_send, parent=bottom)
@@ -1496,7 +1532,7 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
         return thread_presenter.access_note(backend, origin, thread) if backend is not None else ""
 
     def access_note(note):
-        if note and alive():
+        if note and alive() and not scope_denied:
             composer.set_access_note(note)
 
     def probe_questions():
@@ -1517,7 +1553,7 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
         return pending
 
     def show_question_accent(pending):
-        if not alive():
+        if not alive() or scope_denied:
             return
         if pending:
             questions.configure(style="Primary.TButton", text=f"Questions ({pending})")
@@ -1527,6 +1563,14 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
             questions.configure(style="TButton", text="Questions")
             _apply_icon(dialog, questions, "Questions", size=13, ink="muted", gap=4)
             questions.accessible_name = "Questions"
+
+    def inbox_state(row):
+        if alive() and not scope_denied and not detail_state["settled_changed"] and isinstance(row, dict):
+            detail_state["settled"] = row.get("settled") is True
+
+    if isinstance(backend, RemoteBackend) and "settled" not in (session or {}):
+        controller.submit(controller.readers, lambda: backend.inbox_thread_state(origin, thread),
+                          inbox_state, lambda _exc: None, show_scope_notice=False)
 
     if backend is not None:
         controller.submit(controller.readers, probe_access, access_note, lambda _exc: None,
@@ -1539,7 +1583,7 @@ def open_thread(controller, origin, thread, *, session=None, back_to=None):
 
 
 def _activity_section(dialog, controller, origin, thread, apply_transcript, *, parent=None,
-                      reveal=None, on_subagent_click=None, on_detail=None):
+                      reveal=None, on_subagent_click=None, on_detail=None, permitted=lambda: True):
     """The read-only delegated-activity section of one thread window.
 
     History and detail can arrive in either order. Both views share expansion
@@ -1683,6 +1727,21 @@ def _activity_section(dialog, controller, origin, thread, apply_transcript, *, p
     visible_runs = set()
     group_buttons = {}
     child_frames = {}
+    detail_request = None
+
+    def clear():
+        nonlocal history, last_model, visible_runs, reveal_key, detail_request
+        detail_request = None
+        history = last_model = reveal_key = None
+        visible_runs = set()
+        expanded.clear()
+        for widget in (*group_buttons.values(), *child_frames.values()):
+            widget.destroy()
+        group_buttons.clear()
+        child_frames.clear()
+        status.configure(text="")
+        if section_open[0]:
+            toggle_section()
 
     def set_history(transcript):
         nonlocal history, visible_runs
@@ -1799,14 +1858,16 @@ def _activity_section(dialog, controller, origin, thread, apply_transcript, *, p
                 child_frames.pop(key).destroy()
 
     def refresh():
-        if not alive():
+        nonlocal detail_request
+        if not alive() or not permitted():
             return
         if backend is None:
             render(thread_activity.build([], unavailable=True))
             return
+        request = detail_request = object()
 
         def show(payload):
-            if not alive():
+            if not alive() or not permitted() or request is not detail_request:
                 return
             if on_detail is not None:
                 on_detail(payload)
@@ -1814,7 +1875,7 @@ def _activity_section(dialog, controller, origin, thread, apply_transcript, *, p
             render(thread_activity.build(subagents, unavailable=(subagents is None)))
 
         def failed(_exc):
-            if not alive():
+            if not alive() or not permitted() or request is not detail_request:
                 return
             render(thread_activity.build([], unavailable=True))
 
@@ -1824,7 +1885,7 @@ def _activity_section(dialog, controller, origin, thread, apply_transcript, *, p
     disclosure.configure(command=toggle_section)
     refresh_button.configure(command=refresh)
     refresh()
-    return set_history, toggle, refresh
+    return set_history, toggle, refresh, clear
 
 
 class ComposerRow:
@@ -1852,6 +1913,7 @@ class ComposerRow:
                                                          composer=composer)
         self.on_outcome = on_outcome
         self.busy = False
+        self.access_denied = False
         self.real_theme = _has_real_theme(dialog)
         self.photos = []            # list of (filename, pil_image, thumb_photo)
         self.photo_attempt = None   # frozen UUID v4 across uncertain photo retries
@@ -1952,6 +2014,12 @@ class ComposerRow:
     def _alive(self):
         return _alive(self.controller, "thread", self.dialog)
 
+    def set_access_denied(self, denied):
+        self.access_denied = denied
+        for widget in (self.entry, self.attach_button, self.mode_button, self.dictate_button, self.send_button):
+            if widget is not None:
+                widget.configure(state="disabled" if denied or widget is self.send_button and self.busy else "normal")
+
     def _notice(self, message):
         if not self._alive():
             return
@@ -2009,7 +2077,7 @@ class ComposerRow:
         self.send_button.configure(text=send_text)
 
     def _choose_mode(self):
-        if not self.real_theme or self.dialog.host is None or len(self.available_modes) <= 1:
+        if self.access_denied or not self.real_theme or self.dialog.host is None or len(self.available_modes) <= 1:
             return
         labels = {"queue": "Queue (send after turn)", "steer": "Steer (mid-turn update)", "restart": "Restart turn"}
         entries = []
@@ -2071,13 +2139,13 @@ class ComposerRow:
         self._sync_mode_ui()
 
     def _remove_photo(self, index):
-        if 0 <= index < len(self.photos):
+        if not self.busy and not self.access_denied and 0 <= index < len(self.photos):
             self.photos.pop(index)
             self.photo_attempt = None
             self._render_photos()
 
     def attach_clicked(self):
-        if not self.real_theme or self.busy:
+        if not self.real_theme or self.busy or self.access_denied:
             return
         if len(self.photos) >= 4:
             self._notice("Up to 4 photos can be sent at once.")
@@ -2100,7 +2168,7 @@ class ComposerRow:
                 self._notice("One or more selected files could not be opened as an image.")
 
     def _on_paste(self, _event=None):
-        if not self.real_theme or self.busy:
+        if not self.real_theme or self.busy or self.access_denied:
             return None
         try:
             from pathlib import Path
@@ -2130,12 +2198,14 @@ class ComposerRow:
         return None
 
     def dictate_clicked(self):
+        if self.access_denied:
+            return
         # Keep the typed draft while the shared voice review handles this thread.
         self.controller.dictate_to_thread(self.origin, self.thread, session=self.session,
                                           alive=self._alive)
 
     def send_clicked(self):
-        if self.busy:
+        if self.busy or self.access_denied:
             return
         controller = self.controller
         backend = controller.backend
@@ -2148,6 +2218,7 @@ class ComposerRow:
 
             pil_list = [img for _, img, _ in self.photos]
             caption = self.entry.get().strip()
+            revision = self.presenter.revision
             if self.photo_attempt is None:
                 self.photo_attempt = str(uuid.uuid4())
             attempt = self.photo_attempt
@@ -2162,12 +2233,12 @@ class ComposerRow:
                 self.busy = False
                 if not self._alive():
                     return
-                self.send_button.configure(state="normal")
+                self.send_button.configure(state="disabled" if self.access_denied else "normal")
                 self.photos.clear()
                 self.photo_attempt = None
                 self._render_photos()
-                if self.entry.get().strip() == caption:
-                    self.entry.delete(0, "end")
+                if self.presenter.revision == revision:
+                    self.draft_value.set("")
                 self._notice("Photo sent." if len(pil_list) == 1 else f"{len(pil_list)} photos sent.")
                 if self.on_outcome is not None:
                     self.on_outcome()
@@ -2176,7 +2247,7 @@ class ComposerRow:
                 self.busy = False
                 if not self._alive():
                     return
-                self.send_button.configure(state="normal")
+                self.send_button.configure(state="disabled" if self.access_denied else "normal")
                 self._notice(str(exc) if isinstance(exc, BackendError) and getattr(exc, "args", None)
                              else "Couldn’t send photo. Try again.")
 
@@ -2199,7 +2270,7 @@ class ComposerRow:
                 self.busy = False
                 if not self._alive():
                     return
-                self.send_button.configure(state="normal")
+                self.send_button.configure(state="disabled" if self.access_denied else "normal")
                 if self.entry.get().strip() == text:
                     self.entry.delete(0, "end")
                 self.send_mode = "queue"
@@ -2212,7 +2283,7 @@ class ComposerRow:
                 self.busy = False
                 if not self._alive():
                     return
-                self.send_button.configure(state="normal")
+                self.send_button.configure(state="disabled" if self.access_denied else "normal")
                 self._notice(str(exc) if isinstance(exc, BackendError) and getattr(exc, "args", None)
                              else "The action could not be sent.")
 
@@ -2237,7 +2308,7 @@ class ComposerRow:
             self.busy = False
             if not self._alive():
                 return
-            self.send_button.configure(state="normal")
+            self.send_button.configure(state="disabled" if self.access_denied else "normal")
             message, clear = self.presenter.finish(activation, outcome,
                                                    entry_text=self.entry.get())
             if clear:
@@ -2250,7 +2321,7 @@ class ComposerRow:
             self.busy = False
             if not self._alive():
                 return
-            self.send_button.configure(state="normal")
+            self.send_button.configure(state="disabled" if self.access_denied else "normal")
             self._notice(str(exc) if isinstance(exc, BackendError) and getattr(exc, "args", None)
                          else "The message could not be sent.")
 

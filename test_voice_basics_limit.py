@@ -1,4 +1,5 @@
 import io
+from types import SimpleNamespace
 import wave
 from unittest.mock import Mock
 
@@ -22,6 +23,10 @@ def test_at_limit_keeps_bounded_audio_and_requires_explicit_send(mode):
         return original_upload(wav, *args, **kwargs)
 
     desk.utterance = upload
+    if mode == "tap":
+        # Tap takes are hands-free: the speaker keeps talking, so the silence detector never ends it.
+        desk.talk.vad = lambda: SimpleNamespace(started=True, finished=False, frames=[],
+                                                suppress_cue=lambda _n: None, feed=lambda _f: None)
     desk.tick(0)
     desk.talk._begin_manual(mode, 0)
     held = mode == "push"

@@ -13,7 +13,7 @@ def manage(record):
     if record.get("t3") is not True or not isinstance(thread, str) or not THREAD.fullmatch(thread):
         return False, "invalid T3 inbox target"
     action = record.get("action")
-    if action not in ("pin", "unpin", "settle", "snooze"):
+    if action not in ("pin", "unpin", "settle", "unsettle", "snooze"):
         return False, "invalid inbox action"
     if "until" in record:
         until = record["until"]

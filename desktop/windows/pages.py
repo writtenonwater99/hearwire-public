@@ -32,7 +32,6 @@ class Pages:
         return self.stack[-1]
 
     def reveal(self, event):
-        self.tray.activated = True
         dialog = getattr(self.sheet or self.current, "dialog", None)
         if dialog:
             dialog.reveal(event)

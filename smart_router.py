@@ -12,7 +12,9 @@ speaks naturally without a rigid 'tell <X> to <Y>' prefix:
      compete semantically, asking only when genuinely ambiguous.
 """
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -174,6 +176,20 @@ def natural_split(utterance, sessions=()):
     return "", message
 
 
+def _seconds(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        try:
+            at = float(value)
+        except ValueError:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            at = stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).timestamp()
+        return at if math.isfinite(at) else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def owner_recent_sends(root, *, allowed_origin=None, limit=25):
     """Read recent owner 'sent' records from talkback.jsonl (newest first)."""
     if not root:
@@ -201,11 +217,12 @@ def owner_recent_sends(root, *, allowed_origin=None, limit=25):
             item = json.loads(line)
         except ValueError:
             continue
-        if item.get("kind") != "sent":
+        if not isinstance(item, dict) or item.get("kind") != "sent":
             continue
         origin = item.get("to")
         thread = item.get("thread")
-        if not origin or not thread:
+        at = _seconds(item.get("logged") or item.get("at"))
+        if not all(isinstance(key, str) and key for key in (origin, thread)) or at is None:
             continue
         if allowed_origin is not None and origin != allowed_origin:
             continue
@@ -215,7 +232,7 @@ def owner_recent_sends(root, *, allowed_origin=None, limit=25):
                 "thread": thread,
                 "mic": item.get("mic"),
                 "text": str(item.get("text") or "")[:400],
-                "at": float(item.get("logged") or item.get("at") or 0),
+                "at": at,
             }
         )
         if len(rows) >= limit:
@@ -232,13 +249,14 @@ def recent_spoken_by_thread(hub_recent):
         origin = line.get("origin") or line.get("_scope_origin")
         thread = line.get("thread")
         text = str(line.get("text") or "").strip()
-        if not origin or not thread or not text:
+        at = _seconds(line.get("at") or line.get("_spooled_at"))
+        if not all(isinstance(key, str) and key for key in (origin, thread)) or not text or at is None:
             continue
         key = (origin, thread)
         grouped.setdefault(key, []).append(
             {
                 "text": text[:500],
-                "at": float(line.get("at") or line.get("_spooled_at") or 0),
+                "at": at,
                 "agent": line.get("agent"),
             }
         )
@@ -472,13 +490,14 @@ def suggest(
 ):
     """Smart multi-signal + optional LLM thread routing suggestion."""
     now = time.time() if now is None else now
+    valid_sessions = []
+    for session in sessions:
+        if isinstance(session, dict) and (at := _seconds(session.get("at", 0))) is not None:
+            valid_sessions.append(dict(session, at=at))
     if reply_target is not None:
-        return talkback.suggest(utterance, sessions, now=now, reply_target=reply_target)
-
-    live_all = sorted(
-        (s for s in sessions if now - s.get("at", 0) <= talkback.LIVE_S),
-        key=lambda s: -s.get("at", 0),
-    )
+        return talkback.suggest(utterance, valid_sessions, now=now, reply_target=reply_target)
+    live_all = sorted((s for s in valid_sessions if now - s["at"] <= talkback.LIVE_S),
+                      key=lambda s: -s["at"])
     routable_all = [
         s for s in live_all
         if talkback.route_kind(s) and s.get("online") is not False
@@ -489,7 +508,7 @@ def suggest(
 
     address, message = natural_split(utterance, live_all)
     if not message:
-        return talkback.suggest(utterance, display_pool or sessions, now=now)
+        return talkback.suggest(utterance, display_pool or valid_sessions, now=now)
 
     spoken_map = recent_spoken_by_thread(hub_recent)
     owner_sends = owner_recent_sends(root, allowed_origin=allowed_origin)

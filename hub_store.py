@@ -595,8 +595,8 @@ def append_relay_session(path, batch, row):
         return
     if batch.exists() or path.exists() and path.stat().st_size + len(line) > 2 * SESSIONS_MAX:
         _compact_sessions(path, batch, row["at"], origin=row["origin"], incoming=len(line))
-    with open(path, "ab", buffering=0, opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
-        out.write(line)
+    with open_event_append(path) as out:
+        write_event_record(out, line)
 
 
 def schedule_session_compaction(root, spawn):
@@ -621,13 +621,13 @@ def _session_line(row):
 def _restore_sessions(path, batch, now):
     rows, _ = _session_rows(batch, now)
     retained = {}
-    with open(path, "ab", buffering=0, opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+    with open_event_append(path) as out:
         for row in sorted(rows.values(), key=lambda row: -row["at"]):
             line = _session_line(row)
             origin = row["origin"]
             total = retained.get(origin, 0) + len(line)
             if total <= SESSIONS_MAX:
-                out.write(line)
+                write_event_record(out, line)
                 retained[origin] = total
     batch.unlink()
 
@@ -650,11 +650,11 @@ def _append(path, value, cap, *, before_append=None):
             write(path, keep[keep.find(b"\n") + 1:].decode("utf8", "replace") if keep else "")
     except FileNotFoundError:
         pass
-    with path.open("ab", buffering=0) as f:
+    with open_event_append(path) as stream:
         encoded = (json.dumps(value, ensure_ascii=False) + "\n").encode("utf8")
         if before_append is not None:
             before_append()
-        f.write(encoded)
+        write_event_record(stream, encoded)
 
 
 COMMANDS = ("read", "summary", "start", "t3_start", "agent_setup", "inbox_manage", "t3_remote", "privacy_purge",

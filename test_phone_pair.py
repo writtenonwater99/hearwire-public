@@ -134,12 +134,14 @@ def test_mint_reuses_existing_phone_slot_adds_secondary_and_auto_switches_speake
     assert third["name"] == "iPhone 2"
 
 
-def test_hub_endpoint_rejects_phone_and_tablet_and_allows_paired_desktop(tmp_path, monkeypatch):
+def test_hub_endpoint_requires_phone_pairing_grant(tmp_path, monkeypatch):
     cfg_file = tmp_path / "config.local.json"
     cfg_file.write_text(
         json.dumps(
             {
                 "hub_serve": True,
+                "desktop_phone_pairing": ["mac"],
+                "desktop_cross_machine": ["laptop"],
                 "hub_url": "https://hub.example.ts.net:8443",
             }
         ),
@@ -184,23 +186,25 @@ def test_hub_endpoint_rejects_phone_and_tablet_and_allows_paired_desktop(tmp_pat
     assert st2 == 403
 
     # Remote paired desktop cannot run enable_https remotely -> 403 forbidden
-    st3, _ = call("POST", "laptop", "laptop", body={"action": "enable_https"})
+    st3, _ = call("POST", "mac", "laptop", body={"action": "enable_https"})
     assert st3 == 403
 
-    # Paired desktop (without needing desktop_cross_machine) CAN check status and mint a phone QR code -> 200
     import hub_routes
 
-    for method in ("GET", "POST"):
-        route, match = hub_routes.find(method, "/v1/devices/pair-phone")
-        assert route is not None and route.desktop == hub_routes.ALLOW
-        desk_h = SimpleNamespace(control_only=True, device="laptop", device_form="laptop")
-        assert hub_routes.permits(desk_h, route, match, "") is True
-    st4, data4 = call("GET", "laptop", "laptop")
-    assert st4 == 200 and data4["ready"] is True
-    st5, data5 = call("POST", "laptop", "laptop", body={"action": "mint"})
-    assert st5 == 200 and data5["ready"] is True and data5["link"].startswith("hearwire://pair?")
-    st6, data6 = call("POST", "mac", "laptop", body={"action": "mint"})
-    assert st6 == 200 and data6["ready"] is True and data6["link"].startswith("hearwire://pair?")
+    desktop = SimpleNamespace(control_only=True, device="laptop", device_form="laptop")
+    status_route, match = hub_routes.find("GET", phone_pair.ENDPOINT)
+    assert hub_routes.permits(desktop, status_route, match, "")
+    mint_route, match = hub_routes.find("POST", phone_pair.ENDPOINT)
+    assert not hub_routes.permits(desktop, mint_route, match, "")
+    assert hub_routes.permits(SimpleNamespace(control_only=True, device="mac"), mint_route, match, "")
+
+    status, data = call("GET", "laptop", "laptop")
+    assert status == 200 and data["ready"] is True
+    for replace in (True, False):
+        status, data = call("POST", "laptop", "laptop", body={"action": "mint", "replace": replace})
+        assert status == 403 and data["code"] == "forbidden"
+    status, data = call("POST", "mac", "laptop", body={"action": "mint"})
+    assert status == 200 and data["ready"] is True and data["link"].startswith("hearwire://pair?")
 
 
 def test_windows_local_backend_pair_phone_roundtrip(tmp_path, monkeypatch):
@@ -224,3 +228,60 @@ def test_windows_local_backend_pair_phone_roundtrip(tmp_path, monkeypatch):
     assert minted["link"].startswith("hearwire://pair?")
     assert len(minted["qr_rows"]) >= 21
 
+
+
+def test_ungranted_local_desktop_cannot_replace_existing_phone(tmp_path, monkeypatch):
+    config = tmp_path / "config.local.json"
+    config.write_text(json.dumps({"hub_serve": True, "hub_url": "https://hub.example.ts.net:8443"}))
+    monkeypatch.setenv("HEARWIRE_CONFIG", str(config))
+    root = tmp_path / "spool"
+    service = hub.Hub(root, machine="hub")
+    phone_pair.mint_phone_pairing(root, hub_url="https://hub.example.ts.net:8443")
+    registry = (root / "tokens.json").read_bytes()
+    responses = []
+    handler = SimpleNamespace(hub=service, device="hub", device_form="desktop", control_only=True,
+                              headers={"Host": "localhost:3790", "Content-Length": "17"},
+                              body=lambda _: {"action": "mint"},
+                              reply=lambda data, status=200: responses.append((status, data)))
+    phone_pair.handle_get(handler)
+    phone_pair.handle_post(handler)
+    assert [status for status, _ in responses] == [200, 403]
+    assert (root / "tokens.json").read_bytes() == registry
+
+
+def test_pairing_mint_quota_is_reserved_before_minting(tmp_path, monkeypatch):
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    service = hub.Hub(tmp_path, machine="hub")
+    started, release = Event(), Event()
+
+    def mint(*_args, **_kwargs):
+        started.set()
+        assert release.wait(5)
+        return {"device": "iphone"}
+
+    def request():
+        replies = []
+        handler = SimpleNamespace(hub=service, device="desktop", device_form="desktop", control_only=True,
+                                  headers={"Host": "hub.example.ts.net", "Content-Length": "17"},
+                                  body=lambda _: {"action": "mint"},
+                                  reply=lambda data, status=200: replies.append(status))
+        phone_pair.handle_post(handler)
+        return replies[0]
+
+    monkeypatch.setattr(phone_pair, "_MINT_TIMES", deque())
+    monkeypatch.setattr(phone_pair, "MAX_MINTS_PER_MINUTE", 1)
+    monkeypatch.setattr(phone_pair, "may_pair", lambda _: True)
+    monkeypatch.setattr(phone_pair, "phone_pairing_status",
+                        lambda **_: {"ready": True, "hub_url": "https://hub.example.ts.net:8443"})
+    monkeypatch.setattr(phone_pair, "mint_phone_pairing", mint)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(request)
+        try:
+            assert started.wait(5)
+            assert pool.submit(request).result(timeout=3) == 429
+        finally:
+            release.set()
+        assert first.result(timeout=5) == 200

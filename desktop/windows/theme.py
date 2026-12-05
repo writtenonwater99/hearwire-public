@@ -1289,6 +1289,9 @@ class Dialog:
         self.window, self.theme = window, theme
         self.before_menu = before_menu
         self.fixed_height = fixed_height
+        self._layout_metrics = None
+        self._resize_view = None
+        self._resize = []
         if not theme.dialogs_styled:
             theme.style_dialogs()
         window.palette_fields = []
@@ -1306,11 +1309,12 @@ class Dialog:
                 render_header(self.host.tray, window, self.host.tray.controller.panel_data())
             elif window.key != "notice":
                 sheet = window.key == "confirm"
-                header = ttk.Frame(window, padding=tuple(map(self.px, (16, 18, 16, 12) if sheet else
-                                                            (12, 11, 12, 11))),
+                header_inset = (16, 18, 16, 12) if sheet else (12, 11, 12, 11)
+                header = ttk.Frame(window, padding=tuple(map(self.px, header_inset)),
                                    style="SheetHeading.TFrame" if sheet else "TFrame")
                 window.header = header
                 header.pack(fill="x")
+                self._resize.append(lambda: header.configure(padding=tuple(map(self.px, header_inset))))
                 if window.key != "confirm":
                     first_pair = window.key == "pairing" and self.host.tray.controller.backend is None
                     tray = self.host.tray
@@ -1327,6 +1331,7 @@ class Dialog:
                                     style="Heading.TLabel" if window.key == "confirm" else "PageHeading.TLabel",
                                     wraplength=self.px(280) if window.key != "confirm" else self.px(362))
                 heading.pack(side="left", fill="x", expand=True)
+                self._resize.append(lambda: heading.configure(wraplength=self.px(362 if sheet else 280)))
                 self.host.tray.drag_header(heading)
                 if not sheet:
                     window.header_rule = theme.rule(window)
@@ -1334,11 +1339,13 @@ class Dialog:
             ttk.Label(window, text=title, style="Heading.TLabel").pack(
                 anchor="w", padx=self.px(16), pady=(self.px(16), self.px(12)))
         self.commands = ttk.Frame(window, style="Card.TFrame" if self.host and window.key != "confirm" else "TFrame")
-        padding = tuple(map(self.px, {
+        inset = {
             "notice": (16, 0), "mic": (16, 12), "confirm": (16, 0, 16, 4),
             "threads": (14, 10, 14, 8), "thread": (14, 10, 14, 10),
             "attention_threads": (14, 10, 14, 8), "snoozed_threads": (14, 10, 14, 8),
-        }.get(getattr(window, "key", ""), (16, 14))))
+        }.get(getattr(window, "key", ""), (16, 14))
+        padding = tuple(map(self.px, inset))
+        self._resize.append(lambda: self.body.configure(padding=tuple(map(self.px, inset))))
         self.scroller = None
         if scroll_height:
             middle = self.middle = ttk.Frame(window)
@@ -1378,11 +1385,18 @@ class Dialog:
 
             view.configure(yscrollcommand=yscroll)
 
+            if not self.fixed_height:
+                def resize_view():
+                    limit = scroll_height() if callable(scroll_height) else scroll_height
+                    height = min(limit, self.body.winfo_reqheight())
+                    if int(view.cget("height")) != height:
+                        view.configure(height=height)
+
+                self._resize_view = resize_view
+
             def layout(event):
                 if not self.fixed_height:
-                    height = min(scroll_height, event.height)
-                    if view.winfo_reqheight() != height:
-                        view.configure(height=height)
+                    resize_view()
                 view.configure(scrollregion=(0, 0, event.width, event.height))
                 if self.host and not self.fixed_height:
                     self.host.schedule()
@@ -1407,6 +1421,15 @@ class Dialog:
             self.body.pack(fill="both", expand=True)
             self.scroll_body = self.body
 
+    def update_dimensions(self):
+        metrics = (self.theme.dpi, self.width())
+        if metrics != self._layout_metrics:
+            self._layout_metrics = metrics
+            for resize in self._resize:
+                resize()
+        if self._resize_view is not None:
+            self._resize_view()
+
     def width(self):
         if self.host:
             # Clamp the design width to the panel's actual available width, so a
@@ -1419,9 +1442,17 @@ class Dialog:
         return self.px(408) if not hasattr(self.window, "minsize") else self.window.minsize()[0]
 
     def text(self, value, *, style="TLabel", gap=0, parent=None):
-        label = ttk.Label(parent or self.body, text=value, style=style, justify="left",
-                          wraplength=max(self.px(180), self.width() - self.px(52)))
-        label.pack(fill="x", anchor="w", pady=(0, self.px(gap) if gap else 0))
+        label = ttk.Label(parent or self.body, text=value, style=style, justify="left")
+
+        def resize():
+            if label.winfo_exists():
+                label.configure(wraplength=max(self.px(180), self.width() - self.px(52)))
+                if label.winfo_manager() == "pack":
+                    label.pack_configure(pady=(0, self.px(gap) if gap else 0))
+
+        label.pack(fill="x", anchor="w")
+        resize()
+        self._resize.append(resize)
         return label
 
     def boxed(self, value, *, style="Surface", inset=(12, 10), gap=10, glyph=None):
@@ -1565,8 +1596,11 @@ class Dialog:
                                      style=prefix + (primary_style if item == primary else "Dialog.TButton"))
                     for item, callback in items}
         rows = []
+        visible_labels = tuple(controls)
 
         def layout(*visible):
+            nonlocal visible_labels
+            visible_labels = visible
             for control in controls.values():
                 control.pack_forget()
             for row in rows:
@@ -1596,6 +1630,13 @@ class Dialog:
                                  padx=(gap, 0) if inline else (0, gap))
                     control.lift()
 
+        def resize_actions():
+            if parent.winfo_exists():
+                inset = (0, self.px(8)) if inline else (self.px(16), self.px(10), self.px(16), self.px(10))
+                parent.configure(padding=inset)
+                layout(*visible_labels)
+
+        self._resize.append(resize_actions)
         self.layout_actions = layout
         for control in controls.values():
             if self.host and self.window.key == "echo" and control.cget("text") == "Cancel":

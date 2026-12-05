@@ -67,12 +67,16 @@ def delegated_keys(rows):
 
 def needs_you_approvals(requests, delegated=()):
     """Approval requests that belong on Needs you: none from a delegated/subagent thread."""
-    delegated = set(delegated or ())
+    delegated = {(origin, thread.removeprefix("t3:")) for origin, thread in delegated}
     kept = []
     for request in requests or ():
         if not isinstance(request, dict) or is_delegated_row(request):
             continue
-        if (request.get("origin"), request.get("thread")) in delegated:
+        origin = request.get("origin")
+        identities = (value.removeprefix("t3:") for key in ("thread", "session")
+                      if isinstance((value := request.get(key)), str))
+        if any(identity.lower().startswith(("thread:delegated-task:", "thread:subagent:"))
+               or isinstance(origin, str) and (origin, identity) in delegated for identity in identities):
             continue
         kept.append(request)
     return tuple(kept)

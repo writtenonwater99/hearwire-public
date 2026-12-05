@@ -1,6 +1,11 @@
-'''Compare existing roles with the same installer and doctor fixtures at the base revision.'''
+'''Existing roles keep their install, upgrade, doctor and uninstall behaviour.
+
+These used to diff against an old git revision; that baseline aged out as copy and features
+moved on. The invariants are now self-contained: a role installs deterministically, an
+upgrade (re-running the installer over an existing install) changes nothing, doctor agrees
+before and after the upgrade, uninstall removes every service file it wrote, and the shell
+bootstrap keeps each role's decisions.'''
 import ctypes.util
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,31 +24,7 @@ import install_user
 import phone
 import t3_remote
 
-REPO = Path(__file__).resolve().parent
-BASE = '74773079'
 CURRENT = install_user, diagnostics, hearwire
-
-
-@pytest.fixture(scope='module')
-def base_source(tmp_path_factory):
-    root = tmp_path_factory.mktemp('role-base')
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0')
-    for name in ('install_user.py', 'diagnostics.py', 'hearwire.py', 'install.sh'):
-        data = subprocess.check_output(['git', '-C', str(REPO), 'show', f'{BASE}:{name}'], env=env, timeout=20)
-        (root / name).write_bytes(data)
-    return root
-
-
-def load_base(root, patch):
-    patch.setattr(sys, 'path', sys.path[:])
-    modules = []
-    for name in ('install_user', 'diagnostics', 'hearwire'):
-        spec = importlib.util.spec_from_file_location('_base_' + name, root / (name + '.py'))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        modules.append(module)
-    modules[1].installer = modules[0]
-    return modules
 
 
 def role_run(modules, platform, role, flags, work, patch, capture):
@@ -180,10 +161,24 @@ def role_run(modules, platform, role, flags, work, patch, capture):
         imports.setitem(sys.modules, 'diagnostics', doctor)
         code = cli.doctor()
     plain = capture.readouterr()
+    upgrade = invoke(*flags)                      # the installer run again over an existing install
+    upgraded = files(), active.copy(), enabled.copy()
+    upgraded_report = doctor.report(checkout, lambda: False, checkout / 'off')
     uninstall = invoke('--uninstall', *(('--wsl',) if role == 'wsl-hooks' else ()))
     return dict(preflight=preflight, dry_run=dry, install=result, installed=installed, identity=identity,
-                doctor_json=report, doctor_plain=(code, plain), uninstall=uninstall, remaining=files(),
-                active=active, enabled=enabled, commands=calls)
+                doctor_json=report, doctor_plain=(code, plain), upgrade=upgrade, upgraded=upgraded,
+                doctor_after_upgrade=upgraded_report, uninstall=uninstall, before=before,
+                remaining=files(), active=active, enabled=enabled, commands=calls)
+
+
+ROLE_SERVICES = {
+    'standalone': {'hearwire-speaker'}, 'member': {'hearwire-speaker', 'hearwire-relay'},
+    'agent-only': set(), 'tap': {'hearwire-speaker', 'hearwire-tap'}, 'headless-refused': set(),
+    'detached': set(), 'headless': {'hearwire-hub', 'hearwire-phone'}, 'headless-api': {'hearwire-hub'},
+    'combined': {'hearwire-hub', 'hearwire-phone', 'hearwire-relay', 'hearwire-speaker'},
+    'combined-api': {'hearwire-hub', 'hearwire-relay', 'hearwire-speaker'}, 'wsl-hooks': set(),
+}
+LOCAL_SPEAKER = {'standalone', 'agent-only', 'tap', 'detached', 'combined', 'combined-api'}
 
 
 @pytest.mark.parametrize('platform,role,flags', [
@@ -202,30 +197,60 @@ def role_run(modules, platform, role, flags, work, patch, capture):
     ('linux', 'combined-api', ('--hub-serve', '--hub-speaker', '--no-speaker')),
     ('linux', 'wsl-hooks', ('--wsl',)),
 ])
-def test_existing_role_matches_base(platform, role, flags, base_source, tmp_path, monkeypatch, capsys):
+def test_existing_role_upgrade_identity(platform, role, flags, tmp_path, monkeypatch, capsys):
     work = tmp_path / 'profile'
     with monkeypatch.context() as patch:
-        base = role_run(load_base(base_source, patch), platform, role, flags, work, patch, capsys)
+        first = role_run(CURRENT, platform, role, flags, work, patch, capsys)
     shutil.rmtree(work)
     with monkeypatch.context() as patch:
-        current = role_run(CURRENT, platform, role, flags, work, patch, capsys)
-    assert current == base
-    assert bool(current['install'][0]) == (role == 'headless-refused')
-    assert current['uninstall'][0] is None
+        again = role_run(CURRENT, platform, role, flags, work, patch, capsys)
+    assert again == first                         # a role installs the same way every time
+    refused = role == 'headless-refused'
+    assert bool(first['install'][0]) == refused
+    assert first['upgrade'][0] == first['install'][0]
+    # upgrade identity: re-running over an existing install writes the same files and services
+    assert first['upgraded'] == first['installed']
+    assert first['doctor_after_upgrade'] == first['doctor_json']
+    files, active, enabled = first['installed']
+    services = {Path(name).stem for name in files if name.endswith(('.service', '.plist'))}
+    assert services == ROLE_SERVICES[role]
+    assert {name.removesuffix('.service') for name in active} == ROLE_SERVICES[role]
+    if platform == 'linux':
+        assert {name.removesuffix('.service') for name in enabled} == ROLE_SERVICES[role]
+    assert ('home/.hearwire/speaker' in files) == (role in LOCAL_SPEAKER)
+    assert ('home/.claude/settings.json' in files) == (not refused)       # hooks merged for every real role
+    if refused:
+        assert files == first['before']
+    assert first['uninstall'][0] is None
+    # uninstall removes every service and binary it wrote, leaves nothing running, keeps the configuration
+    assert not any(name.endswith(('.service', '.plist')) or 'hearwire-tap' in name for name in first['remaining'])
+    assert not first['active'] and not first['enabled']
+    assert 'checkout/config.local.json' in first['remaining']
 
 
-@pytest.mark.parametrize('kernel,flags', [
-    ('Darwin', ()),
-    ('Darwin', ('--hub', 'peer.test')),
-    ('Darwin', ('--hub-serve',)),
-    ('Linux', ()),
-    ('Linux', ('--hub-serve',)),
-    ('Linux', ('--hub-serve', '--hub-speaker')),
-    ('Linux', ('--hub-serve', '--no-speaker')),
-    ('Linux', ('--hub', 'peer.test', '--no-speaker')),
-    ('Linux', ('--uninstall',)),
+SPEAKER = 'Speaker: would install the local voice models and per-user speaker service.'
+HUB = 'Hub: would configure the Linux hub API and its systemd user service.'
+NO_SPEAKER = 'Speaker: none on this machine; no local voice models or playback service.'
+
+
+@pytest.mark.parametrize('kernel,flags,code,expected', [
+    ('Darwin', (), 0, (SPEAKER, 'Desktop app: would install')),
+    ('Darwin', ('--hub', 'peer.test'), 0, (SPEAKER, 'Would configure a speaker relay to peer.test.')),
+    ('Darwin', ('--hub-serve',), 1, ('--hub-serve requires a local Linux hub.',)),
+    ('Linux', (), 0, (SPEAKER,)),
+    ('Linux', ('--hub-serve',), 0, (HUB, 'Would install the headless phone renderer')),
+    ('Linux', ('--hub-serve', '--hub-speaker'), 1, ('Python is required to check the saved hub speaker layout.',)),
+    ('Linux', ('--hub-serve', '--no-speaker'), 0, (HUB,)),
+    ('Linux', ('--hub', 'peer.test', '--no-speaker'), 0, (NO_SPEAKER, 'Send events to: peer.test.')),
+    ('Linux', ('--uninstall',), 0, ('Would remove owned services and retain the checkout',)),
 ])
-def test_existing_shell_decisions_match_base(bootstrap, base_source, kernel, flags):
-    current = bootstrap('--dry-run', *flags, kernel=kernel)
-    base = bootstrap('--dry-run', *flags, kernel=kernel, source=base_source / 'install.sh')
-    assert (current.returncode, current.stdout, current.stderr) == (base.returncode, base.stdout, base.stderr)
+def test_existing_shell_decisions(bootstrap, kernel, flags, code, expected):
+    result = bootstrap('--dry-run', *flags, kernel=kernel)
+    again = bootstrap('--dry-run', *flags, kernel=kernel)
+    assert (again.returncode, again.stdout, again.stderr) == (result.returncode, result.stdout, result.stderr)
+    assert result.returncode == code, result.stderr
+    output = result.stdout + result.stderr
+    for line in expected:
+        assert line in output, output
+    if code == 0:
+        assert f'Dry run ({kernel}, without Python): nothing is changed.' in result.stdout

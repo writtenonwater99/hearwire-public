@@ -1,4 +1,10 @@
-import importlib.util
+'''Existing installs keep their install, upgrade, doctor and uninstall identity on every platform.
+
+These used to diff against modules checked out from an old git revision; that baseline aged
+out as features moved on. The invariants are now self-contained: an install is deterministic,
+re-running the installer over an existing install (an upgrade) leaves the same layout and
+services, doctor sees the same result, a dry run writes nothing, and uninstall removes the
+services it registered.'''
 import json
 import os
 from pathlib import Path
@@ -15,32 +21,6 @@ import diagnostics
 import hub_store
 import install_user
 import windows_acl
-
-BASE = '74773079'
-ROOT = Path(__file__).resolve().parent
-
-
-def git_file(path, revision=BASE):
-    return subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT)
-
-
-@pytest.fixture
-def baseline(tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, 'path', sys.path[:])
-    modules = []
-    for name, source in (('routing', 'hook/routing.py'), ('install_user', 'install_user.py'),
-                         ('diagnostics', 'diagnostics.py'), ('hub_store', 'hub_store.py')):
-        path = tmp_path / (name + '.py')
-        path.write_bytes(git_file(source))
-        spec = importlib.util.spec_from_file_location('previous_' + name, path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        modules.append(module)
-    routing, installer, doctor, store = modules
-    installer.routing = doctor.routing = routing
-    doctor.installer = installer
-    return installer, doctor, store
-
 
 class Services:
     def __init__(self):
@@ -200,22 +180,31 @@ def exercise(mod, doctor, store, base, platform, flags, monkeypatch, capsys):
             acls = {str(p.relative_to(base)): windows_acl.descriptor(p) for p in entries} if win and os.name == 'nt' else {}
             return files, directories, acls, services.tasks.copy(), services.enabled.copy(), services.active.copy()
 
+        empty = layout()
         dry = invoke(*flags, '--dry-run')
+        after_dry = layout()
         installed = invoke(*flags)
         wsl = win and flags == ('--hub-serve',)
         if wsl:
             (checkout / '.wsl-hub').write_text('FixtureDistro', encoding='utf-8')
-        result = None
+        result = upgraded_result = upgrade = None
+        before = layout()
         if installed[0] is None:
             values = mod.routing.load(config, env={})
             for name, value in zip(('settings', 'host', 'device', 'directory', 'error'), values):
                 patch.setattr(doctor.routing, name, value)
             result = doctor.report(checkout, lambda: True, checkout / 'off')
-        before = layout()
+            upgrade = invoke(*flags)              # the installer run again over the existing install
+            upgraded = layout()
+            upgraded_result = doctor.report(checkout, lambda: True, checkout / 'off')
+        else:
+            upgraded = before
         uninstall = invoke('--uninstall', *(('--hub-serve',) if wsl else ()))
         after = layout()
     shutil.rmtree(base)
-    return dry, installed, result, before, uninstall, after, services.actions
+    return dict(empty=empty, dry=dry, after_dry=after_dry, installed=installed, result=result,
+                before=before, upgrade=upgrade, upgraded=upgraded, upgraded_result=upgraded_result,
+                uninstall=uninstall, after=after, actions=services.actions)
 
 
 @pytest.mark.parametrize('platform,flags', [
@@ -226,18 +215,23 @@ def exercise(mod, doctor, store, base, platform, flags, monkeypatch, capsys):
     ('darwin', ()), ('darwin', ('--hub', 'fixture')), ('darwin', ('--no-speaker', '--hub', 'fixture')),
     ('darwin', ('--hub-serve',)),
 ])
-def test_existing_install_uninstall_identity_and_doctor_match(platform, flags, baseline, tmp_path, monkeypatch, capsys):
+def test_existing_install_upgrade_uninstall_identity_and_doctor(platform, flags, tmp_path, monkeypatch, capsys):
     base = tmp_path / 'sandbox'
-    old = exercise(*baseline, base, platform, flags, monkeypatch, capsys)
-    current = exercise(install_user, diagnostics, hub_store, base, platform, flags, monkeypatch, capsys)
-    assert current == old
-
-
-def test_wsl_wrapper_and_tray_files_are_identical_to_the_previous_version():
-    assert git_file('install-wsl-hub.ps1', 'HEAD') == git_file('install-wsl-hub.ps1')
-    delegate = b'& ' + bytes((34,)) + b'$PSScriptRoot/install-wsl-hub.ps1' + bytes((34,)) + b' @installArgs'
-    lines = [line.strip() for line in git_file('install.ps1').splitlines()]
-    current = [line.strip() for line in (ROOT / 'install.ps1').read_bytes().splitlines()]
-    assert lines[lines.index(delegate):][:2] == current[current.index(delegate):][:2] == [delegate, b'exit $LASTEXITCODE']
-    result = subprocess.run(['git', 'diff', '--exit-code', BASE, 'HEAD', '--', 'desktop/windows'], cwd=ROOT, capture_output=True)
-    assert result.returncode == 0, result.stdout.decode(errors='replace')
+    first = exercise(install_user, diagnostics, hub_store, base, platform, flags, monkeypatch, capsys)
+    again = exercise(install_user, diagnostics, hub_store, base, platform, flags, monkeypatch, capsys)
+    assert again == first                                   # installs the same way every time
+    assert first['after_dry'] == first['empty']              # a dry run writes nothing
+    assert first['dry'][0] == first['installed'][0]          # and refuses exactly what install refuses
+    if first['installed'][0] is None:
+        assert first['upgrade'][0] is None
+        assert first['before'] != first['empty']             # the install really wrote something
+        assert first['result'] is not None
+        # upgrade identity: files, scheduled tasks and services are unchanged by a re-install
+        assert first['upgraded'] == first['before']
+        assert first['upgraded_result'] == first['result']
+    else:
+        assert first['before'] == first['empty']
+    assert first['uninstall'][0] is None
+    files, _dirs, _acls, tasks, enabled, active = first['after']
+    assert not tasks and not enabled and not active          # every registered service is gone
+    assert not any(name.endswith(('.service', '.plist')) for name in files)
