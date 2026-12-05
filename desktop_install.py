@@ -468,6 +468,29 @@ def _project_version(checkout: Path) -> str:
         return "0.1.0"
 
 
+def _run_psf_installer(args: list[str], say) -> bool:
+    """Run one PSF installer pass. Return False when Smart App Control blocked it."""
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    except OSError as exc:
+        if _is_sac_blocked_exc(exc):
+            say("Windows Application Control blocked the tray Python installer; stopping optional tray setup. "
+                "Core speech remains active.")
+            return False
+        raise
+    if _is_sac_blocked(res.returncode, res.stderr):
+        say("Windows Application Control blocked the tray Python installer; stopping optional tray setup. "
+            "Core speech remains active.")
+        return False
+    if res.returncode != 0:
+        action = "repair" if "/repair" in args else "install"
+        raise Problem(
+            f"Could not {action} signed Python runtime for Windows Tray (exit {res.returncode}). "
+            f"If Python {PSF_PYTHON_VERSION} is already installed elsewhere, repair or remove that per-user copy first."
+        )
+    return True
+
+
 def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=say_default) -> bool:
     """Provision the PSF-signed Python runtime, locked tray dependencies, Start Menu shortcut, and tray config."""
     if sys.platform != "win32":
@@ -515,31 +538,26 @@ def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=sa
                      size=PSF_PYTHON_SIZE, max_bytes=PSF_PYTHON_SIZE, timeout=180)
             if not verify_psf_authenticode(installer_exe):
                 raise Problem("Downloaded Python runtime did not pass PSF Authenticode verification.")
-            try:
-                res = subprocess.run(
-                    [
-                        str(installer_exe), "/quiet", "InstallAllUsers=0", f"TargetDir={runtime_dir}",
-                        "Include_tcltk=1", "Include_test=0", "Include_doc=0",
-                        "Include_launcher=0", "PrependPath=0", "Shortcuts=0", "AssociateFiles=0",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-            except OSError as exc:
-                if _is_sac_blocked_exc(exc):
-                    say("Windows Application Control blocked the tray Python installer; stopping optional tray setup. "
-                        "Core speech remains active.")
-                    return False
-                raise
-            if _is_sac_blocked(res.returncode, res.stderr):
-                say("Windows Application Control blocked the tray Python installer; stopping optional tray setup. "
-                    "Core speech remains active.")
+            install_args = [
+                str(installer_exe), "/quiet", "InstallAllUsers=0", f"TargetDir={runtime_dir}",
+                "Include_tcltk=1", "Include_test=0", "Include_doc=0",
+                "Include_launcher=0", "PrependPath=0", "Shortcuts=0", "AssociateFiles=0",
+            ]
+            if not _run_psf_installer(install_args, say):
                 return False
-            if res.returncode != 0:
+            runtime_files = (python_exe, pythonw_exe, tkinter_pyd)
+            if not all(f.is_file() for f in runtime_files):
+                # Windows Installer can still have this exact version registered (for example after
+                # the runtime folder was deleted by hand) and exit 0 without writing any files.
+                say(f"Python {PSF_PYTHON_VERSION} runtime files are missing after install; repairing the registered copy...")
+                if not _run_psf_installer([str(installer_exe), "/quiet", "/repair"], say):
+                    return False
+            missing = [str(f) for f in runtime_files if not f.is_file()]
+            if missing:
                 raise Problem(
-                    f"Could not install signed Python runtime for Windows Tray (exit {res.returncode}). "
-                    f"If Python {PSF_PYTHON_VERSION} is already installed elsewhere, repair or remove that per-user copy first."
+                    f"The Python {PSF_PYTHON_VERSION} runtime files were not created at {runtime_dir} "
+                    f"(missing: {', '.join(missing)}). If Python {PSF_PYTHON_VERSION} is registered at another "
+                    "path, repair or uninstall that copy in Settings > Apps, then run the installer again."
                 )
         if not verify_psf_authenticode(python_exe, pythonw_exe, tkinter_pyd):
             raise Problem("Installed Windows Tray Python runtime did not pass PSF Authenticode verification.")
@@ -573,7 +591,7 @@ def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=sa
         say("Installing locked Windows Tray packages into signed runtime...")
         sync = subprocess.run(
             [uv, "pip", "install", "--python", str(python_exe), "--require-hashes",
-             "--no-build-isolation", "--no-deps", "-r", str(lock_file)],
+             "--no-build-isolation", "--no-deps", "--link-mode", "copy", "-r", str(lock_file)],
             capture_output=True,
             text=True,
             timeout=300,

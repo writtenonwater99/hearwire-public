@@ -607,3 +607,130 @@ def test_remote_command_rotates_only_scoped_token(tmp_path, remote_client, monke
         digests.append(digest)
     assert digests[0] != digests[1]
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.fixture
+def win_tray(tmp_path, monkeypatch):
+    """Drive install_windows_tray on any host with every Windows side effect stubbed."""
+    import types
+
+    local, roaming = tmp_path / "Local", tmp_path / "Roaming"
+    local.mkdir()
+    roaming.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.delenv("UV_OFFLINE", raising=False)
+    monkeypatch.setattr(desktop_install.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_install, "_stop_windows_tray", lambda checkout: None)
+    monkeypatch.setitem(sys.modules, "windows_acl", types.SimpleNamespace(harden_path=lambda p: None))
+    monkeypatch.setitem(sys.modules, "verified_download",
+                        types.SimpleNamespace(download=lambda url, dest, **kw: dest.write_bytes(b"msi")))
+    runtime = local / "Programs" / "Hearwire Tray" / f"Python-{desktop_install.PSF_PYTHON_VERSION}"
+    state = types.SimpleNamespace(runtime=runtime, calls=[], verified=[], on_run=None, runtime_signed=False)
+
+    def verify(*targets):
+        state.verified.append(targets)
+        if len(targets) == 1:
+            return True                           # the downloaded installer itself
+        return state.runtime_signed and all(t.is_file() for t in targets)
+
+    def run(cmd, **kwargs):
+        state.calls.append([str(c) for c in cmd])
+        return state.on_run([str(c) for c in cmd])
+
+    monkeypatch.setattr(desktop_install, "verify_psf_authenticode", verify)
+    monkeypatch.setattr(desktop_install.subprocess, "run", run)
+    return state
+
+
+def _make_runtime(runtime):
+    (runtime / "DLLs").mkdir(parents=True, exist_ok=True)
+    for rel in ("python.exe", "pythonw.exe", "DLLs/_tkinter.pyd"):
+        (runtime / rel).write_bytes(b"x")
+
+
+class _StopTray(Exception):
+    pass
+
+
+def test_windows_tray_repairs_registered_runtime_with_no_files(tmp_path, win_tray):
+    def on_run(cmd):
+        if "/repair" in cmd:
+            _make_runtime(win_tray.runtime)       # repair rewrites the registered copy
+            win_tray.runtime_signed = True
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "/quiet" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")   # exit 0, nothing written
+        raise _StopTray()                         # the dependency probe: stop here
+
+    win_tray.on_run = on_run
+    notes = []
+    with pytest.raises(_StopTray):
+        desktop_install.install_windows_tray(tmp_path, say=notes.append)
+    installer = [c for c in win_tray.calls if "/quiet" in c]
+    assert "InstallAllUsers=0" in installer[0]
+    assert installer[1][1:] == ["/quiet", "/repair"]
+    assert any("repairing" in n for n in notes)
+    assert len(win_tray.verified[-1]) == 3       # Authenticode only checked once files exist
+
+
+def test_windows_tray_missing_runtime_after_repair_is_not_an_authenticode_error(tmp_path, win_tray):
+    win_tray.on_run = lambda cmd: subprocess.CompletedProcess(cmd, 0, "", "")
+    with pytest.raises(desktop_install.Problem) as err:
+        desktop_install.install_windows_tray(tmp_path, say=lambda _m: None)
+    message = str(err.value)
+    assert "were not created" in message and str(win_tray.runtime) in message
+    assert "python.exe" in message and "Authenticode" not in message
+    assert [c[1:] for c in win_tray.calls if "/repair" in c] == [["/quiet", "/repair"]]
+    assert all(len(targets) == 1 for targets in win_tray.verified[1:])   # no runtime signature check
+
+
+def test_windows_tray_repair_blocked_by_sac_stops_quietly(tmp_path, win_tray):
+    def on_run(cmd):
+        if "/repair" in cmd:
+            return subprocess.CompletedProcess(cmd, 4551, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    win_tray.on_run = on_run
+    notes = []
+    assert desktop_install.install_windows_tray(tmp_path, say=notes.append) is False
+    assert any("Application Control" in n for n in notes)
+
+
+def test_windows_tray_uv_install_copies_instead_of_hard_linking(tmp_path, win_tray, monkeypatch):
+    _make_runtime(win_tray.runtime)
+    win_tray.runtime_signed = True
+    monkeypatch.setattr(desktop_install.shutil, "which", lambda name: "uv" if name == "uv" else None)
+
+    def on_run(cmd):
+        if cmd[:3] == ["uv", "pip", "install"]:
+            raise _StopTray()
+        return subprocess.CompletedProcess(cmd, 1, "", "No module named PIL")
+
+    win_tray.on_run = on_run
+    with pytest.raises(_StopTray):
+        desktop_install.install_windows_tray(tmp_path, say=lambda _m: None)
+    uv_cmd = win_tray.calls[-1]
+    i = uv_cmd.index("--link-mode")
+    assert uv_cmd[i + 1] == "copy"
+    assert "--require-hashes" in uv_cmd and "--no-deps" in uv_cmd
+
+
+def test_fresh_windows_speaker_keeps_driverless_muffle_not_cable_bgfx(tmp_path, monkeypatch):
+    """bgfx=true means the VB-Cable path and switches the driverless WASAPI muffle off."""
+    import sound_mix
+    import win_tap
+
+    config = tmp_path / "config.local.json"
+    config.write_text(json.dumps({"device": "laptop", "device_form": "laptop"}), encoding="utf-8")
+    desktop_install.apply_modern_defaults(tmp_path)
+    fresh = json.loads(config.read_text(encoding="utf-8"))
+    assert "bgfx" not in fresh
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "getwindowsversion", lambda: type("V", (), {"build": 22631})(), raising=False)
+    assert sound_mix.win_tap_available(fresh) is True
+    assert sound_mix.filter_available(tmp_path, fresh) is True
+    assert sound_mix.load(tmp_path, fresh).muffle > 0
+    assert sound_mix.win_tap_available(dict(fresh, bgfx=True)) is False
+    assert win_tap.supported(dict(fresh, bgfx=True)) is False
