@@ -1,0 +1,54 @@
+{
+  "voices": [
+    {
+      "id": "bella",
+      "name": "Bella",
+      "gender": "female",
+      "accent": "US English",
+      "source": "Kokoro af_bella",
+      "license": "Apache-2.0",
+      "sha256": "8f702c42fedf7acd6490e4a32861fe5fe50bd42f43a6624beb2ddb88e95ce965",
+      "size": 4327216,
+      "pocket_model": "english_2026-10",
+      "filename": "bella.safetensors"
+    },
+    {
+      "id": "diana",
+      "name": "Diana",
+      "gender": "female",
+      "accent": "English",
+      "source": "Hearwire",
+      "license": "Hearwire",
+      "sha256": "1e4a3350ea6ad5121150cfd487a5abe011c1d662688f5e1940119ca4cd1bb706",
+      "size": 5949240,
+      "pocket_model": "english_2026-10",
+      "filename": "diana.safetensors"
+    },
+    {
+      "id": "sarah",
+      "name": "Sarah",
+      "gender": "female",
+      "accent": "US English",
+      "source": "Kokoro af_sarah",
+      "license": "Apache-2.0",
+      "sha256": "2f3a9c92e0bb178d066170813367b7ec684e097ebe22ca12a89e1cb6c472288c",
+      "size": 4720432,
+      "pocket_model": "english_2026-10",
+      "filename": "pocket_sarah_205.safetensors",
+      "prompt_speed": 1.11
+    },
+    {
+      "id": "heart",
+      "name": "Heart",
+      "gender": "female",
+      "accent": "US English",
+      "source": "Kokoro af_heart",
+      "license": "Apache-2.0",
+      "sha256": "98395b08ca23d96a165864f9dd4ef2396379f81bf6b3bd87ef9f72b113f00a8b",
+      "size": 4769584,
+      "pocket_model": "english_2026-10",
+      "filename": "pocket_heart_205.safetensors",
+      "prompt_speed": 1.16
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "frameSize": [
+    272,
+    272
+  ],
+  "padding": 8,
+  "fps": 16.666666666666668,
+  "frameCount": 72,
+  "cols": 8,
+  "rows": 9,
+  "hairAtlas": "hair-cels.png",
+  "neutral": "portrait-neutral.png",
+  "hairAtlasNative": "hair-wind-native.png",
+  "nativeFrameSize": [
+    136,
+    136
+  ],
+  "eyeAtlas": "eyes.png",
+  "eyeGlowAtlas": "eyes-lit.png",
+  "eyeRect": [
+    54,
+    142,
+    150,
+    62
+  ],
+  "eyeFrameSize": [
+    150,
+    62
+  ],
+  "eyeCols": 4,
+  "eyePoses": {
+    "open": 0,
+    "attentive": 1,
+    "waiting": 2,
+    "settled": 3,
+    "half": 4,
+    "closed": 5
+  },
+  "sourceSha256": "19f4113c13f406ff2f6b6bec544a528d2616acf8bff6b3240febcec14025a778"
+}
