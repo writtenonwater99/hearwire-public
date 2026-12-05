@@ -114,6 +114,7 @@ def tk_root(_windows_tk_root):
             root.after_cancel(pending)
         for child in root.winfo_children():
             child.destroy()
+        root.attributes("-alpha", 1.0)  # A flat backdrop fades the shared root; don't leak it.
         root.withdraw()
         root.update()
         # Tk images must finalize on their owning thread. Collect widget and

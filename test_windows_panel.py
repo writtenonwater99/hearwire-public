@@ -433,7 +433,7 @@ def test_home_target_requires_latest_scoped_playback_receipt(monkeypatch, tmp_pa
         app.event("spoken", dict(ack, device="other"))
         app.event("spoken", dict(ack, origin="other"))
         app.event("spoken", dict(ack, thread=None))
-        assert app.panel_data()["target"] == "Say who it’s for"
+        assert app.panel_data()["target"] == ""
         app.submit.assert_not_called()
 
         app.event("spoken", dict(ack, thread="first"))

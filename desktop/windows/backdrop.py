@@ -31,8 +31,11 @@ same bounds: a nearly invisible (alpha 1/255) tool window that forwards mouse
 input to the Tk child under the pointer. It owns no taskbar button and is
 never activated, so taskbar mode, pinning and focus stay with the panel.
 
-High Contrast, disabled transparency effects, remote sessions and any native
-failure keep the panel flat and opaque.
+High Contrast keeps the panel flat and opaque. Disabled transparency effects,
+remote sessions and any native failure keep it flat, with no acrylic, but the
+opacity setting still fades the whole panel through Tk's `-alpha` (see
+`solid_alpha`), so the slider stays live. The two never stack: while the acrylic
+is live the panel's `-alpha` is held at 1.
 """
 import ctypes as c
 import functools
@@ -81,6 +84,17 @@ CLEAR_ALPHA = {"dark": 91, "light": 140}
 OPACITY_DEFAULT = 50
 OPACITY_STEP = 5
 OPACITY_KEY = "backdrop_opacity"
+
+
+# Without acrylic the whole panel (text included) is alpha-blended, so the clearest
+# setting stops at half opacity to keep the ink readable over a busy desktop.
+SOLID_ALPHA_FLOOR = .5
+
+
+def solid_alpha(opacity):
+    """Tk `-alpha` for the flat panel: 0 -> SOLID_ALPHA_FLOOR, the default -> .75, 100 -> 1."""
+    share = opacity_value(opacity) / 100
+    return round(SOLID_ALPHA_FLOOR + (1 - SOLID_ALPHA_FLOOR) * share, 3)
 
 
 def opacity_value(value):
@@ -315,6 +329,7 @@ class Backdrop:
         self.pressed = None
         self.subclassed = False
         self.passthrough = False  # A pinned panel passes input through; the catcher must not catch it.
+        self.solid_window = None  # The flat panel faded with Tk `-alpha` while there is no acrylic.
         self._subclass_proc = _SUBCLASSPROC(self._owner_proc)
 
     @property
@@ -325,11 +340,31 @@ class Backdrop:
         """Make `window` glass when `palette` is the glass palette; otherwise ensure it is flat."""
         if not is_glass(mode, palette) or os.name != "nt":
             self.detach()
+            # High Contrast stays fully opaque; a flat light/dark panel still follows the slider.
+            self.fade(window, mode in KEYS)
             return False
         try:
-            return self.attach(window, mode)
+            attached = self.attach(window, mode)
         except (OSError, AttributeError, ValueError):
             self.detach()
+            attached = False
+        # Acrylic carries the opacity itself; a native failure falls back to the faded flat panel.
+        self.fade(window, not attached)
+        return attached
+
+    def fade(self, window, solid):
+        """Hold `window` at `solid_alpha(opacity)` when `solid`, else at full alpha (never both)."""
+        alpha = solid_alpha(self.opacity) if solid else 1.0
+        self.solid_window = window if solid else None
+        try:
+            if not window.winfo_exists():
+                self.solid_window = None
+                return False
+            if abs(float(window.attributes("-alpha")) - alpha) > .001:
+                window.attributes("-alpha", alpha)
+            return True
+        except Exception:  # A stand-in or a window Tk is tearing down.
+            self.solid_window = None
             return False
 
     def attach(self, window, mode):
@@ -436,12 +471,15 @@ class Backdrop:
             return False
         self.opacity = opacity
         if self.catcher is None:
-            return False
+            return self.solid_window is not None and self.fade(self.solid_window, True)
         try:
             self.tint()
             self.sync()
         except (OSError, AttributeError, ValueError):
+            window = self.window
             self.detach()
+            if window is not None:
+                self.fade(window, True)
             return False
         return True
 

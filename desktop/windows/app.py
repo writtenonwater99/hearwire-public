@@ -1565,7 +1565,7 @@ class App:
     @staticmethod
     def talk_destination(target):
         if not target:
-            return "Say who it’s for"
+            return ""  # No recipient row text until a thread is chosen.
         agent = plain(target.get("agent"), 32).strip() or "Agent"
         name = plain(target.get("name") or target.get("label"), 120).strip() or "Untitled thread"
         return f"To {agent} · {name}"
@@ -3432,8 +3432,8 @@ class App:
             settings.text("High Contrast is on, so Hearwire uses your contrast theme’s solid colours. "
                           "This setting applies again when High Contrast is off.", style="Muted.TLabel", gap=8, parent=design)
         elif not is_glass(theme.mode, theme.colors):
-            settings.text("Windows transparency effects are off, so the backdrop is solid. "
-                          "This setting applies when they are on.", style="Muted.TLabel", gap=4, parent=design)
+            settings.text("Windows transparency effects are off, so there is no blur. This setting "
+                          "fades the whole panel instead.", style="Muted.TLabel", gap=4, parent=design)
             ttk.Button(design, text="Open Windows transparency settings…", style="Quiet.TButton",
                        command=lambda: os.startfile("ms-settings:easeofaccess-visualeffects")).pack(
                            anchor="w", pady=(0, px(8)))

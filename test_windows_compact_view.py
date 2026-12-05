@@ -242,8 +242,21 @@ def test_compact_face_routes_one_gesture_to_talk(compact_app, gesture):
     assert calls == ["record", "stop"] and app.talk_press is None
 
 
+@pytest.fixture
+def motion_allowed(monkeypatch):
+    """Keep the live (animated) meter path even where Windows animation effects are off.
+
+    With them off, `Theme.low_resource` sends `EdgeLights.refresh` to its static reader, which shows
+    a frame only while the hub reports playback, so an injected live frame would never draw the mark.
+    """
+    from desktop.windows import playback_motion, theme
+
+    monkeypatch.setattr(playback_motion, "_allows_motion", lambda: True)
+    monkeypatch.setattr(theme, "_allows_motion", lambda: True)
+
+
 @pytest.mark.parametrize("compact_app", [("light", 96), ("dark", 144)], indirect=True)
-def test_hover_leaves_live_waveform_and_title_visible(compact_app):
+def test_hover_leaves_live_waveform_and_title_visible(motion_allowed, compact_app):
     from perf.windows_tray_evidence import descendants
 
     tray = compact_app.tray

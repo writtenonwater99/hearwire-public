@@ -994,7 +994,8 @@ def talk_control(tray, parent, model):
         active, opening, pending = current["mic"], current["opening"], current["transcribing"]
         can_talk = current["talk"]
         if active:
-            title, detail = "Stop and review", "Microphone open · " + current["capture_label"]
+            title = "Stop and review"
+            detail = " · ".join(filter(None, ("Microphone open", current["capture_label"])))
         elif opening:
             title, detail = "Opening microphone…", current["capture_label"]
         elif pending:

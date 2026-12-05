@@ -192,6 +192,16 @@ class Theme:
         return (self.semibold if strong else self.family, -self.px(size),
                 self.semibold_weight if strong else "normal")
 
+    def pixel_font(self, spec):
+        """A named font exactly matching a ``text_font``/``display_font`` spec.
+
+        ``font.Font(font=spec)`` round-trips through ``font actual``, which reports whole points on
+        Windows: at 144 DPI an 18 px face (13.5 pt) comes back as 14 pt, about 19 px, so measurements
+        ran ~5% wider than the widgets drawn with the same spec. Keeping the pixel size avoids that.
+        """
+        family, size, weight = spec
+        return font.Font(self.root, family=family, size=size, weight=weight)
+
     def display_font(self, size):
         if self.display_family and not self.contrast:
             return self.display_family, -self.px(size), "bold"
@@ -315,13 +325,13 @@ class Theme:
         self.alpha_icons.clear()
         body = self.text_font(14)
         semibold = self.text_font(14, strong=True)
-        self.body_font = font.Font(self.root, font=body)
-        self.title_font = font.Font(self.root, font=semibold)
-        self.meta_font = font.Font(self.root, font=self.text_font(12))
-        self.caption_font = font.Font(self.root, font=self.text_font(12, strong=True))
-        self.output_title_font = font.Font(self.root, font=self.text_font(16, strong=True))
-        self.playback_title_font = font.Font(self.root, font=self.display_font(23))
-        self.output_status_font = font.Font(self.root, font=self.text_font(11))
+        self.body_font = self.pixel_font(body)
+        self.title_font = self.pixel_font(semibold)
+        self.meta_font = self.pixel_font(self.text_font(12))
+        self.caption_font = self.pixel_font(self.text_font(12, strong=True))
+        self.output_title_font = self.pixel_font(self.text_font(16, strong=True))
+        self.playback_title_font = self.pixel_font(self.display_font(23))
+        self.output_status_font = self.pixel_font(self.text_font(11))
         s.configure(".", background=p["bg"], foreground=p["fg"], font=body,
                     fieldbackground=p["bg"], bordercolor=p["border"], focuscolor=p["focus"],
                     lightcolor=p["border"], darkcolor=p["border"], insertcolor=p["fg"])

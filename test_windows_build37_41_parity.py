@@ -136,6 +136,12 @@ class _Api:
     def cursor_pos(self, _ref):
         return True
 
+    def visible(self, _hwnd):
+        return False  # The test hotspots are fake handles, never shown native windows.
+
+    def setpos(self, *_args):
+        return True
+
 
 def _pinned_layer(mute, skip):
     queue = []

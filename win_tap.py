@@ -43,6 +43,8 @@ PEAK_GUARD_FLOOR = 0.0015
 FADE_IN_S = 0.110
 FADE_OUT_S = 0.090
 POLL_SESSIONS_S = 0.060
+PROBE_TIMEOUT_S = 0.200         # first loopback packets measured at 47-78 ms on Win11 Realtek; 35 ms was too short
+PROBE_STEP_S = 0.015            # poll step so fast stacks proceed as soon as audio arrives
 SR = 48000
 BLOCK = 480                     # 10 ms at 48 kHz
 
@@ -410,6 +412,32 @@ def _session_meter_peak(session) -> float:
         return 0.0
 
 
+def probe_loopback_signal(
+    streams,
+    meter_active: dict,
+    *,
+    timeout_s: float = PROBE_TIMEOUT_S,
+    step_s: float = PROBE_STEP_S,
+    sleep=time.sleep,
+    clock=time.monotonic,
+) -> None:
+    """Drain loopback streams until every meter-active one has delivered signal or `timeout_s` passes.
+
+    Streams whose session meter is idle are drained once but never waited on. Drained probe audio is
+    pre-duck Plain Duck audio and is discarded; `had_signal` on each stream records the verdict.
+    """
+    streams = list(streams)
+    deadline = clock() + max(0.0, timeout_s)
+    while True:
+        for _pid, pls in streams:
+            pls.drain()
+        waiting = [pls for pid, pls in streams if meter_active.get(pid) and not pls.had_signal]
+        remaining = deadline - clock()
+        if not waiting or remaining <= 0:
+            return
+        sleep(min(step_s, remaining))
+
+
 class _TreeState:
     """Per-root-PID ring buffer, 20 ms jitter pre-buffer, 1-sample drift control, and blast guard."""
 
@@ -631,14 +659,13 @@ class WinTapMuffler:
             if not opened:
                 return
 
-            # Brief 35 ms probe at Plain Duck to leave exclusive/DRM silent captures on Plain Duck
+            # Probe at Plain Duck (polling up to PROBE_TIMEOUT_S) to leave exclusive/DRM silent captures on Plain Duck
             meter_active = {}
             for root_pid, _, member_rows in opened:
                 meter_active[root_pid] = any(_session_meter_peak(s) > 0.025 for s, _, _, _ in member_rows)
-            time.sleep(0.035)
+            probe_loopback_signal([(root_pid, pls) for root_pid, pls, _ in opened], meter_active)
             capturable: list[_TreeState] = []
             for root_pid, pls, member_rows in opened:
-                pls.drain()
                 if meter_active[root_pid] and not pls.had_signal:
                     # Active meter with zero loopback signal -> protected/exclusive stream; keep Plain Duck
                     for _, _, app, _ in member_rows:

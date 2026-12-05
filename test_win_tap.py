@@ -117,3 +117,63 @@ def test_live_wasapi_process_loopback_stream_activates_and_drains():
         assert isinstance(chunks, list)
     finally:
         stream.close()
+
+
+class _FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, dt):
+        assert dt > 0
+        self.t += dt
+
+
+class _FakeLoopback:
+    """Loopback stream whose first non-silent packet arrives at `signal_at_s` (None = never)."""
+
+    def __init__(self, clock, signal_at_s):
+        self.clock = clock
+        self.signal_at_s = signal_at_s
+        self.had_signal = False
+        self.drains = 0
+
+    def drain(self):
+        self.drains += 1
+        if self.signal_at_s is not None and self.clock() >= self.signal_at_s:
+            self.had_signal = True
+        return []
+
+
+def test_probe_waits_for_slow_realtek_first_packet_at_70ms():
+    clock = _FakeClock()
+    slow = _FakeLoopback(clock, 0.070)  # Realtek on Win11: first packets at 47-78 ms
+    win_tap.probe_loopback_signal([(10, slow)], {10: True}, sleep=clock.sleep, clock=clock)
+    assert slow.had_signal is True  # captured -> muffled, not misclassified as DRM/silent
+    assert 0.070 <= clock.t < 0.070 + win_tap.PROBE_STEP_S + 1e-9  # proceeds promptly once audio arrives
+    assert win_tap.PROBE_TIMEOUT_S >= 0.2
+
+
+def test_probe_returns_immediately_for_fast_device_and_ignores_idle_meters():
+    clock = _FakeClock()
+    fast = _FakeLoopback(clock, 0.0)
+    idle = _FakeLoopback(clock, None)  # meter idle: never waited on
+    win_tap.probe_loopback_signal([(1, fast), (2, idle)], {1: True, 2: False}, sleep=clock.sleep, clock=clock)
+    assert fast.had_signal is True
+    assert idle.had_signal is False
+    assert clock.t == 0.0
+
+
+def test_probe_gives_up_after_200ms_on_genuinely_silent_capture():
+    clock = _FakeClock()
+    silent = _FakeLoopback(clock, None)  # exclusive/DRM: meter active, loopback stays silent
+    late = _FakeLoopback(clock, 0.250)
+    win_tap.probe_loopback_signal(
+        [(1, silent), (2, late)], {1: True, 2: True}, sleep=clock.sleep, clock=clock
+    )
+    assert silent.had_signal is False
+    assert late.had_signal is False  # beyond the window -> plain duck fallback
+    assert abs(clock.t - win_tap.PROBE_TIMEOUT_S) < 1e-9
+    assert silent.drains >= 2

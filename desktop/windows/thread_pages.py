@@ -88,7 +88,8 @@ def _pill_font(theme):
     cached = getattr(theme, "_thread_pill_font", None)
     if cached is not None and getattr(theme, "_thread_pill_font_dpi", None) == theme.dpi:
         return cached
-    face = font.Font(theme.root, font=theme.text_font(11, strong=True))
+    family, size, weight = theme.text_font(11, strong=True)
+    face = font.Font(theme.root, family=family, size=size, weight=weight)  # Exact px; see Theme.pixel_font.
     theme._thread_pill_font = face
     theme._thread_pill_font_dpi = theme.dpi
     return face
