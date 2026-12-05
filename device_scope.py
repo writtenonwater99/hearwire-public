@@ -3,7 +3,7 @@
 import hub_store as store
 
 DESKTOP = ("desktop", "laptop")
-ORIGIN_EVENTS = {"line", "spoken", "window", "needs", "finished", "thread.changed"}
+ORIGIN_EVENTS = {"line", "spoken", "window", "needs", "finished", "thread.changed", "approval"}
 
 
 def settings():
@@ -43,8 +43,8 @@ def sessions(handler):
 
 
 def event_allowed(event, data, own):
-    return (own is None or (event not in ORIGIN_EVENTS and "origin" not in data)
-            or source(data) == own)
+    return (own is None or not data.get("_cross_origin") and (
+        source(data) == own or (event not in ORIGIN_EVENTS and "origin" not in data and "_scope_origin" not in data)))
 
 
 def source(data):
@@ -52,7 +52,8 @@ def source(data):
 
 
 def public(data):
-    return {key: value for key, value in data.items() if key != "_scope_origin"} if "_scope_origin" in data else data
+    private = {"_scope_origin", "_cross_origin"}
+    return {key: value for key, value in data.items() if key not in private} if private.intersection(data) else data
 
 
 def state(data, own):

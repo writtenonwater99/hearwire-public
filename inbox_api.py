@@ -207,6 +207,8 @@ def organize(handler, action, obj, target, pair):
             changes.update(snoozed_until=None, snoozed_bridge=[until, bridge_until], snoozed_at=now)
     if action == "settle" and settled_flag and target["phase"] in ("idle", "finished"):
         changes["seen"] = handler.device, revision
+    if action == "settle" and not settled_flag:
+        changes["unsettled_at"] = inbox.clock()
     if changes:
         inbox.annotate(pair, **changes)
     return handler.reply(dict(ok=True, backend="t3" if applied else "hearwire"))

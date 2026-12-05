@@ -142,6 +142,7 @@ def test_sse_stop(api, tmp_path):
         def event():
             kind = response.readline().strip()
             data = json.loads(response.readline()[6:])
+            assert response.readline() == f"id: {data['sequence']}\n".encode()
             assert response.readline() == b"\n"
             return kind, data
         kind, state = event()
@@ -151,7 +152,9 @@ def test_sse_stop(api, tmp_path):
         kind, line = event()
         assert kind == b"event: line"
         assert (line["project"], line["text"], line["audio"]) == ("Project", "Hello", None)
-        assert json.load(api("GET", "/v1/state"))["recent"][-1] == line
+        state = json.load(api("GET", "/v1/state"))
+        assert state["event_sequence"] >= line.pop("sequence")
+        assert state["recent"][-1] == line
 
 
 def test_follow_rotation(tmp_path):

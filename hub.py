@@ -2,6 +2,7 @@
 import base64
 from collections import deque
 from contextlib import contextmanager, ExitStack
+from copy import deepcopy
 from functools import cached_property, wraps
 import hashlib
 import json
@@ -26,14 +27,14 @@ import hub_audit
 import hub_handoff
 import hub_retention
 import delivery_receipts as receipts
-from hub_http import BodyError, HTTPHandler, HubServer, MAX_STREAMS
+from hub_http import BodyError, HTTPHandler, HubServer, MAX_STREAMS, event_cursor, event_packet
 import inbox_api
 import privacy_api
 import t3_controls
 from t3_text import clean as t3_display_text, event_text as t3_event_text
 import device_scope
 import hub_routes
-from inbox import Inbox
+from inbox import AUTO_SETTLE_AFTER_S, Inbox
 import approval_api
 from approvals import Approvals
 import rich_cards
@@ -158,12 +159,21 @@ def follow(path, stop):
 
 LANGUAGE_VERIFY_INTERVAL_S = 10
 LANGUAGE_CHANGE_INTERVAL_S = 2
+EVENT_HISTORY_SIZE = 512
+
+
+class Subscriber(queue.Queue):
+    def __init__(self, sse):
+        super().__init__(128)
+        self.sse = sse
+        self.replay = ()
 
 
 class Hub:
     def __init__(self, root, render_phone=True, stt_model="small.en", machine=None, language="en",
                  stt_language_detection=False, verification=None, *, auto_send_voice=False, secret_machine=None,
-                 stt_options=None, voice_cooldown_seconds=2.0, follow_spoken_origin=True, voice_router=None):
+                 stt_options=None, voice_cooldown_seconds=2.0, follow_spoken_origin=True, voice_router=None,
+                 auto_settle_after_s=AUTO_SETTLE_AFTER_S):
         self.root = root
         self.render_phone = render_phone
         self.follow_spoken_origin = follow_spoken_origin is not False
@@ -188,7 +198,7 @@ class Hub:
         hub_retention.sweep(root, startup=True)
         self.reply_windows = ReplyWindows(root)
         self.handoffs = hub_handoff.Handoffs()
-        self.inbox = Inbox(root, machine)
+        self.inbox = Inbox(root, machine, auto_settle_after_s=auto_settle_after_s)
         self.purges = privacy_api.Purges(self)
         self.receipts = receipts.Ledger(root)
         self.cards = rich_cards.Cards(root, self.emit)
@@ -199,6 +209,10 @@ class Hub:
         self.recent_origins = {}
         self.clients = {}   # subscriber queue -> paired device id
         self.control_clients = set()
+        # Keep a previous instance's cursor out of this instance's replay window.
+        self.event_sequence = secrets.randbits(52)
+        self.event_history = deque(maxlen=EVENT_HISTORY_SIZE)
+        self.event_history_floor = self.event_sequence
         self.skip_requests = deque()
         self.stream_slots = threading.BoundedSemaphore(MAX_STREAMS)
         self.lock = threading.RLock()
@@ -405,6 +419,7 @@ class Hub:
             result.update(language=self.language, stt_language_detection=self.stt_language_detection)
             result.update(self.voice_policy())
             result["delivery_receipts"] = True
+            result["event_sequence"] = self.event_sequence
             now = time.time()
             phone_wake_enabled = phone_wake.enabled(self)
             until, valid_until, reason = playback_gate(self.root, now)
@@ -482,6 +497,41 @@ class Hub:
             return [line for line in self.recent if origin is None
                     or self.recent_origins.get(line["id"], line.get("origin")) == origin]
 
+    def _record_event(self, event, data, to):
+        self.event_sequence += 1
+        entry = self.event_sequence, event, deepcopy(data), to
+        self.event_history.append(entry)
+        return entry
+
+    def clear_event_history(self):
+        with self.lock:
+            self.event_history.clear()
+            self.event_history_floor = self.event_sequence
+
+    @staticmethod
+    def event_payload(event, data, to, device, control_only, own):
+        if to is not None and device != to:
+            return None
+        if event in ("window", secret_requests.EVENT) and device != data["device"]:
+            return None
+        if event == "desktop.counts" and not control_only:
+            return None
+        if not device_scope.event_allowed(event, data, own):
+            return None
+        if event == "approval":
+            if control_only and not approval_api.desktop_allowed(device):
+                return None
+            if not control_only and device != data["device"]:
+                return None
+            return {key: data[key] for key in ("id", "state")}
+        if event == secret_requests.EVENT:
+            return {}
+        payload = policy_commands.client_event(event, device_scope.state(data, own) if event == "state" else data,
+                                               device)
+        if event == "line" and control_only:
+            payload = dict(payload, origin=device_scope.source(data))
+        return device_scope.public(payload)
+
     def emit(self, event, data, *, to=None):
         with self.lock:
             if event == "line" and "prompt_start_expires_at" in data:
@@ -501,32 +551,17 @@ class Hub:
                 self.recent.append(device_scope.public(data))
                 self.recent_origins[data["id"]] = device_scope.source(data)
                 self.recent_origins = {line["id"]: self.recent_origins.get(line["id"]) for line in self.recent}
-            for client in self.clients.copy():
-                if to is not None and self.clients[client] != to:
-                    continue
-                if event in ("window", secret_requests.EVENT) and self.clients[client] != data["device"]:
-                    continue
-                own = device_scope.origin_limit(self.clients[client], client in self.control_clients)
-                if event == "approval":
-                    if client in self.control_clients:
-                        if not approval_api.desktop_allowed(self.clients[client]) or (
-                                own is not None and device_scope.source(data) != own):
-                            continue
-                    elif self.clients[client] != data["device"]:
-                        continue
-                elif not device_scope.event_allowed(event, data, own):
+            entry = self._record_event(event, data, to)
+            for client, device in self.clients.copy().items():
+                control_only = client in self.control_clients
+                own = device_scope.origin_limit(device, control_only)
+                payload = self.event_payload(event, data, to, device, control_only, own)
+                if payload is None:
                     continue
                 if event == "skip" and client.qsize() >= client.maxsize - 1:
                     continue  # Leave room for other events on a slow stream.
                 try:
-                    payload = ({} if event == secret_requests.EVENT else
-                               {key: data[key] for key in ("id", "state")} if event == "approval"
-                               else policy_commands.client_event(event, device_scope.state(data, own)
-                                                                 if event == "state" else data, self.clients[client]))
-                    if event == "line" and client in self.control_clients:
-                        payload = dict(payload, origin=device_scope.source(data))
-                    payload = device_scope.public(payload)
-                    client.put_nowait((event, payload))
+                    client.put_nowait(entry if client.sse else (event, payload))
                 except queue.Full:
                     self.clients.pop(client, None)
 
@@ -622,8 +657,8 @@ class Hub:
                     self.complete_playback(device, line, *offer)
 
     @contextmanager
-    def subscribe(self, device=None, control_only=False):
-        client = queue.Queue(128)
+    def subscribe(self, device=None, control_only=False, *, sse=False, resume_from=None):
+        client = Subscriber(sse)
         try:
             with self.lock:
                 self.clients[client] = device
@@ -631,7 +666,18 @@ class Hub:
                     self.control_clients.add(client)
                 elif device:
                     store.client_poll(self.root, device)
-                client.put_nowait(("state", dict(self.snapshot(False), you=device)))
+                if not sse:
+                    client.put_nowait(("state", dict(self.snapshot(False), you=device)))
+                elif resume_from is None:
+                    client.put_nowait((self.event_sequence, "state", self.snapshot(False), None))
+                else:
+                    latest = self.event_sequence
+                    oldest_cursor = self.event_history[0][0] - 1 if self.event_history else latest
+                    if oldest_cursor <= resume_from <= latest:
+                        client.replay = tuple(entry for entry in self.event_history if entry[0] > resume_from)
+                    else:
+                        client.replay = ((latest, "snapshot_required", dict(type="snapshot_required", reason="gap"),
+                                          None),)
             yield client
         finally:
             with self.lock:
@@ -1265,8 +1311,6 @@ class Handler(HTTPHandler):
             return phone_pair.handle_get(self)
         if self.path == policy_commands.RULES:
             return policy_commands.rules(self)
-        if self.path == "/v1/events":
-            return self.events()
         if self.path == "/v1/settings/reply-window":
             return self.reply(self.hub.snapshot(False)["reply_window"])
         if self.path == policy_commands.SETTINGS:
@@ -1327,43 +1371,60 @@ class Handler(HTTPHandler):
         if not self.hub.stream_slots.acquire(blocking=False):
             return self.reply({"error": "event_stream_limit", "code": "event_stream_limit"}, 503)
         try:
-            self.stream_events()
+            values = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("resumeFrom")
+            cursor = event_cursor(values if values is not None else self.headers.get_all("Last-Event-ID"))
+            self.stream_events(cursor)
         finally:
             self.hub.stream_slots.release()
 
-    def stream_events(self):
+    def stream_events(self, cursor):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.connection.settimeout(20)
-        with self.hub.subscribe(self.device, self.control_only) as client:
+        with self.hub.subscribe(self.device, self.control_only, sse=True, resume_from=cursor) as client:
             counts = None
+            replay = iter(client.replay)
+            client.replay = ()
             while client in self.hub.clients and not self.hub.stop.is_set():
+                entry = next(replay, None)
+                historical = entry is not None and entry[1] != "snapshot_required"
+                if entry is None:
+                    try:
+                        entry = client.get(timeout=15)
+                    except queue.Empty:
+                        if self.control_only:
+                            current = self.desktop_counts()
+                            if current != counts:
+                                with self.hub.lock:
+                                    if not client.empty():
+                                        continue  # Send already queued events before assigning a later sequence.
+                                    entry = self.hub._record_event("desktop.counts", current, self.device)
+                packet = b": keep-alive\n\n"
                 opening = None
-                try:
-                    event, data = client.get(timeout=15)
-                    if event == "skip" and not store.skip_fresh(data["at"], time.time()):
+                if entry is not None:
+                    sequence, event, raw, to = entry
+                    is_opening = event == "line" and "prompt_start_expires_at" in raw
+                    if historical and (is_opening or sequence <= self.hub.event_history_floor):
                         continue
-                    if event == "line" and "prompt_start_expires_at" in data:
-                        opening = data
+                    if event == "skip" and not store.skip_fresh(raw["at"], time.time()):
+                        continue
                     own = device_scope.limit(self)
-                    if not device_scope.event_allowed(event, data, own):
+                    data = self.hub.event_payload(event, raw, to, self.device, self.control_only, own)
+                    if data is None:
                         continue
                     if event == "state":
-                        data = dict(device_scope.state(data, own), device_form=self.device_form)
+                        data = dict(data, device_form=self.device_form, event_sequence=sequence)
                         self.advertise_voice_settings(data)
                         if self.control_only:
                             counts = self.desktop_counts()
                             data.update(counts)
-                    packet = f"event: {event}\ndata: {json.dumps(data)}\n\n"
-                except queue.Empty:
-                    packet = ": keep-alive\n\n"
-                    if self.control_only:
-                        current = self.desktop_counts()
-                        if current != counts:
-                            counts = current
-                            packet = f"event: desktop.counts\ndata: {json.dumps(counts)}\n\n"
+                    elif event == "desktop.counts":
+                        counts = data
+                    packet = event_packet(event, data, sequence)
+                    if is_opening:
+                        opening = data
                 if not authorized(self.hub.root, self.headers.get("Authorization", "")):
                     return
                 if opening is not None:
@@ -1372,7 +1433,7 @@ class Handler(HTTPHandler):
                             continue
                         self.hub.wake_playback(self.device, opening.get("group", opening["id"]))
                 try:
-                    self.wfile.write(packet.encode())
+                    self.wfile.write(packet)
                     self.wfile.flush()
                     if not self.control_only:
                         store.client_poll(self.hub.root, self.device)
@@ -2340,11 +2401,12 @@ HELP_PROMPT = (
 
 def serve(root, port, render_phone=True, stt_model="small.en", machine=None, language="en",
           stt_language_detection=False, auto_send_voice=False, *, secret_machine=None, native_windows=False,
-          stt_options=None, voice_cooldown_seconds=2.0, follow_spoken_origin=True, voice_router=None):
+          stt_options=None, voice_cooldown_seconds=2.0, follow_spoken_origin=True, voice_router=None,
+          auto_settle_after_s=AUTO_SETTLE_AFTER_S):
     hub = Hub(root, render_phone, stt_model, machine, language, stt_language_detection,
               auto_send_voice=auto_send_voice, secret_machine=secret_machine, stt_options=stt_options,
               voice_cooldown_seconds=voice_cooldown_seconds, follow_spoken_origin=follow_spoken_origin,
-              voice_router=voice_router)
+              voice_router=voice_router, auto_settle_after_s=auto_settle_after_s)
     server_options = {"exclusive_address": True} if native_windows else {}
     with receipts.hub_instance(root), HubServer(("127.0.0.1", port), Handler, **server_options) as server:
         server.hub = hub
@@ -2479,6 +2541,8 @@ def cli(args, routing):
             options["voice_cooldown_seconds"] = routing.settings["voice_cooldown_seconds"]
         if "voice_router" in routing.settings:
             options["voice_router"] = routing.settings["voice_router"]
+        if "auto_settle_after_s" in routing.settings:
+            options["auto_settle_after_s"] = routing.settings["auto_settle_after_s"]
         if hub_speaker(routing.settings):
             origin, options["secret_machine"] = local_identity(routing.settings, routing.device)
         else:

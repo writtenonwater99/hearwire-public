@@ -12,9 +12,16 @@ import hub
 import hub_store as store
 import speech_policy
 import t3_controls
-from test_desktop_scope import language_pack_files, tray  # noqa: F401
-from test_hub import api, json_reply, legacy_hub  # noqa: F401
+import test_desktop_scope
+import test_hub
+from test_hub import json_reply
 from test_inbox import refresh_now, row, snapshot
+
+
+api = test_hub.api
+legacy_hub = test_hub.legacy_hub
+tray = test_desktop_scope.tray
+language_pack_files = test_desktop_scope.language_pack_files
 
 
 def refusal(response, status, code):
@@ -69,6 +76,7 @@ def test_skip_reaches_only_the_selected_app_speaker(tray, api, tmp_path, selecte
         for line in stream:
             if line.startswith(b"event: "):
                 data = json.loads(next(stream).removeprefix(b"data: "))
+                assert next(stream) == f"id: {data['sequence']}\n".encode()
                 assert next(stream) == b"\n"
                 return line[7:].decode().strip(), data
         pytest.fail("event stream closed")
@@ -97,7 +105,7 @@ def test_skip_reaches_only_the_selected_app_speaker(tray, api, tmp_path, selecte
                 if kind == "skip":
                     skips.append(data)
             if device == selected and device != "laptop":
-                assert len(skips) == 1 and skips[0].keys() == {"at"}
+                assert len(skips) == 1 and skips[0].keys() == {"at", "sequence"}
                 assert type(skips[0]["at"]) in (int, float) and started <= skips[0]["at"] <= finished
             else:
                 assert not skips

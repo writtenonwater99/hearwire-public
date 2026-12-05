@@ -146,7 +146,15 @@ def _snapshot(reader, state, observed, timing=None):
     except Exception:
         threads, problems = [], ["t3_unavailable"]
     issues.extend(p for p in problems if isinstance(p, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", p))
-    from inbox import CONFIRMATION_FIELDS
+    from inbox import CONFIRMATION_FIELDS, delegated_reference
+    from inbox_t3 import environment_id
+
+    for record in terminal:
+        ref = delegated_reference(record)
+        record.pop("delegatedFrom", None)
+        record.pop("delegated_from", None)
+        if ref:
+            record["delegated_from"] = ref
     fields = ("thread", "title", "project", "agent", "model", "parent", "at", "phase", "phase_at",
               "revision", "pinned", "settled", "snoozed_until", *CONFIRMATION_FIELDS)
     for item in threads[:inbox_hook.LIMIT]:
@@ -159,8 +167,10 @@ def _snapshot(reader, state, observed, timing=None):
         record["t3"] = True
         terminal.append(record)
     awaiting = _progress_fields(reader, terminal, state, observed, timing)
-    body = json.dumps(dict(threads=terminal, issues=sorted(set(issues))[:20], native_actions=NATIVE_ACTIONS),
-                      sort_keys=True, separators=(",", ":")).encode("utf-8")
+    snapshot = dict(threads=terminal, issues=sorted(set(issues))[:20], native_actions=NATIVE_ACTIONS)
+    if identity := environment_id(getattr(reader, "db", None)):
+        snapshot["environment_id"] = identity
+    body = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return body, awaiting
 
 
@@ -298,6 +308,23 @@ def start_local(root, origin, stop):
     return start(lambda body: write_local(root, origin, body), stop)
 
 
+def _downgrade_registry(data, level):
+    """Drop delegation metadata first so Wave A hubs keep their confirmation fields."""
+    from inbox import CONFIRMATION_FIELDS
+
+    if level == 1:
+        fields = {"delegated_from"}
+        changed = data.pop("environment_id", None) is not None
+    else:
+        fields = {"milestone", "opening", "progress_eligible", "phase_at", *CONFIRMATION_FIELDS} - {"delegated_from"}
+        changed = False
+    for row in data["threads"]:
+        for field in fields.intersection(row):
+            del row[field]
+            changed = True
+    return changed
+
+
 def start_remote(ssh, host, directory, origin):
     if not host or routing.check(host, origin, directory):
         raise ValueError("invalid registry routing")
@@ -305,30 +332,27 @@ def start_remote(ssh, host, directory, origin):
     command = (f"umask 077; mkdir -p {registry} && test ! -L {registry} && cd {registry} && chmod 700 . && "
                f'tmp=$(mktemp .{origin}.XXXXXXXX) && trap \'rm -f "$tmp"\' 0 && '
                f'cat > "$tmp" && mv -f "$tmp" {origin}.json')
-    legacy_until = 0.
+    legacy_level, legacy_until = 0, 0.
+
     def publish(body):
-        nonlocal legacy_until
+        nonlocal legacy_level, legacy_until
         if relay_client.enabled():
             data = json.loads(body)
-            from inbox import CONFIRMATION_FIELDS
-            legacy_fields = ("milestone", "opening", "progress_eligible", "phase_at", *CONFIRMATION_FIELDS)
-            extended = any(field in row for row in data["threads"] for field in legacy_fields)
-            if not extended or time.monotonic() >= legacy_until:
+            minimum_level = legacy_level if time.monotonic() < legacy_until else 0
+            rejection = None
+            for level in range(3):
+                changed = level == 0 or _downgrade_registry(data, level)
+                if level < minimum_level or (level > minimum_level and not changed):
+                    continue
                 try:
                     relay_client.request([*ssh, host], "registry", data, timeout=30)
+                except relay_client.RegistryRejected as exc:
+                    rejection = exc
+                else:
+                    if level > minimum_level:
+                        legacy_level, legacy_until = level, time.monotonic() + 300
                     return
-                except relay_client.RegistryRejected:
-                    if not extended:
-                        raise
-            # An older broker strictly validates this snapshot. Preserve ordinary
-            # lifecycle, and only remember the downgrade after a successful retry.
-            for row in data["threads"]:
-                for field in legacy_fields:
-                    row.pop(field, None)
-            relay_client.request([*ssh, host], "registry", data, timeout=30)
-            if time.monotonic() >= legacy_until:
-                legacy_until = time.monotonic() + 300
-            return
+            raise rejection
         subprocess.run([*ssh, host, command], input=body, capture_output=True, timeout=30, check=True)
     publish.timing_root = _timing_root()
     return start(publish, threading.Event())

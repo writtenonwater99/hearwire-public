@@ -191,7 +191,7 @@ def execute(root, action, value=None):
             if not store.ID.fullmatch(path.stem):
                 continue
             try:
-                threads, _, _ = read_snapshot(path, path.stem, include_milestones=False)
+                threads, *_ = read_snapshot(path, path.stem, include_milestones=False)
             except (OSError, ValueError):
                 continue
             recent.update(threads)

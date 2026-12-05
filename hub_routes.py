@@ -36,7 +36,7 @@ MACHINE = rf"(?P<origin>{store.ID.pattern})"
 R = Route
 ROUTES = (
     R("GET", "/v1/state", "get_app", SCOPED, "selection"),
-    R("GET", "/v1/events", "get_app", SCOPED, "selection"),
+    R("GET", "/v1/events", "events", SCOPED, "selection"),
     R("GET", r"/v1/delivery-receipts/[a-f0-9]{32}", "delivery_receipt", SCOPED, "resource"),
     R("GET", "/v1/machines", "get_app", SCOPED, "selection"),
     R("GET", rf"/v1/machines/{MACHINE}/catalog", "get_app", SCOPED, "selection"),

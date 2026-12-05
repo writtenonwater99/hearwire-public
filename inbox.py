@@ -14,6 +14,7 @@ import hub_store as store
 
 
 RETENTION = 30 * 86400
+AUTO_SETTLE_AFTER_S = 7 * 86400
 SNAPSHOT_BYTES = 2 * 1024 * 1024
 THREADS_PER_MACHINE = 400
 PREFERENCES_MAX = 4096
@@ -21,6 +22,7 @@ READERS_MAX = 16
 PHASES = ("working", "needs", "finished", "idle")
 ISSUE = re.compile(r"[a-z][a-z0-9_-]{0,79}")
 ERROR_CLASS = re.compile(r"[a-z][a-z0-9_]{0,39}")
+T3_ENVIRONMENT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 REQUEST_KINDS = ("approval", "user_input")
 RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting", "completed", "failed",
                 "interrupted", "cancelled", "rolled_back")
@@ -29,7 +31,7 @@ LINEAGES = ("subagent", "side_chat", "workflow_step", "delegated")
 # Registry fields an origin adds for the confirmation core. Older brokers reject them, so the
 # relay strips exactly these on a downgrade; the hub derives the public fields from them.
 CONFIRMATION_FIELDS = ("pending_request", "run_status", "failed_at", "error_class", "limit_reset_at",
-                       "snoozed_at", "lineage", "native_subagent", "blocked_on_wait")
+                       "snoozed_at", "lineage", "native_subagent", "blocked_on_wait", "delegated_from")
 # T3 threadStatus.ts ladder, highest first.
 STATUS_LADDER = ("needs_approval", "needs_input", "waiting", "working", "limited", "failed", "stopped",
                  "done", "ready")
@@ -44,6 +46,35 @@ def timestamp(value):
 
 def identifier(value, pattern):
     return isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def delegated_reference(raw):
+    for field in ("delegated_from", "delegatedFrom"):
+        ref = raw.get(field)
+        if isinstance(ref, dict):
+            origin = ref.get("origin", ref.get("environmentId"))
+            thread = ref.get("thread", ref.get("threadId"))
+            if identifier(origin, store.ID) and identifier(thread, store.THREAD):
+                return dict(origin=origin, thread=thread)
+
+
+def parent_keys(records, environments):
+    """Resolve local parent ids and T3 environment ids to visible hub thread keys."""
+    origins = defaultdict(list)
+    for origin, environment in environments.items():
+        origins[environment].append(origin)
+    parents = {}
+    for key, row in records.items():
+        parent = key[0], row.get("parent")
+        ref = row.get("delegated_from")
+        if ref and not parent[1]:
+            origin, thread = ref["origin"], ref["thread"]
+            parent = origin, thread
+            if parent not in records and len(origins[origin]) == 1:
+                parent = origins[origin][0], thread
+        if parent != key and parent in records:
+            parents[key] = parent
+    return parents
 
 
 def revision_key(revision):
@@ -77,6 +108,11 @@ def clean_thread(raw, origin):
         result[field] = " ".join(value.split())[:160] if isinstance(value, str) else ""
     parent = raw.get("parent")
     result["parent"] = parent if identifier(parent, store.THREAD) and parent != result["thread"] else None
+    if ref := delegated_reference(raw):
+        result["delegated_from"] = ref
+        # Older T3 projections copied the remote thread id into the local parent field.
+        if result["parent"] == ref["thread"]:
+            result["parent"] = None
     if raw.get("subagent") is True:
         result["subagent"] = True
     until = raw.get("snoozed_until")
@@ -136,7 +172,7 @@ def _child_live(child):
     return status in OPEN_RUNS if status is not None else child["phase"] in ("working", "needs")
 
 
-def rolled_up_requests(records):
+def rolled_up_requests(records, parents=None):
     """T3 pendingSubagentRequestsByThread (threadShell.ts) over one hub's records.
 
     A live subagent's approval or user-only card is flagged on every ancestor up its subagent
@@ -144,45 +180,66 @@ def rolled_up_requests(records):
     rolls up. A side chat asks its user directly, so its questions flag its parent as well.
     Provider-native subagents ask on their parent and are skipped. Returns
     {parent key: dict(kind, child_id, child_title, revision, count, user_only, at)}."""
+    if parents is None:
+        parents = parent_keys(records, {})
     found = {}
 
-    def flag(key, kind, child, user_only):
+    def flag(key, kind, child, user_only, cross_origin=False):
         current = found.get(key)
         entry = dict(kind=kind, child_id=child["thread"], child_title=child["title"] or child["project"],
                      revision=child["revision"], user_only=user_only, at=child["pending_request"]["at"] or child["at"])
+        if cross_origin:
+            entry["cross_origin"] = True
+        if child["origin"] != key[0]:
+            entry["child_origin"] = child["origin"]
         if current is None:
             found[key] = dict(entry, count=1)
             return
-        current["count"] += 1
         if current["kind"] != "approval" and kind == "approval":
-            current.update(entry)
+            found[key] = dict(entry, count=current["count"] + 1)
+        else:
+            current["count"] += 1
 
     for key, child in sorted(records.items(), key=lambda item: (-item[1]["at"], item[0])):
-        request, parent, lineage = child.get("pending_request"), child.get("parent"), child.get("lineage")
-        if not parent or not request or not request["blocking"] or child["phase"] != "needs":
+        request, lineage = child.get("pending_request"), child.get("lineage")
+        parent = parents.get(key)
+        if parent is None or not request or not request["blocking"] or child["phase"] != "needs":
             continue
-        if lineage == "side_chat":
-            flag((key[0], parent), request["kind"], child, False)
+        if lineage == "side_chat" and parent[0] == key[0]:
+            flag(parent, request["kind"], child, False)
             continue
-        if lineage != "subagent" or child.get("native_subagent") or not _child_live(child):
+        if ((lineage != "subagent" and not child.get("delegated_from"))
+                or child.get("native_subagent") or not _child_live(child)):
             continue
         if request["kind"] == "user_input" and not request["user_only"]:
             continue  # The coordinator answers child questions; approvals and user-only cards need the user.
         seen = {key}
-        parent_key = key[0], parent
-        while parent_key[1] and parent_key not in seen:
-            seen.add(parent_key)
-            flag(parent_key, request["kind"], child, request["kind"] == "user_input")
-            above = records.get(parent_key)
-            parent_key = (key[0], above["parent"] if above and above.get("lineage") in ("subagent", "side_chat")
-                          else None)
+        cross_origin = False
+        while parent is not None and parent not in seen:
+            seen.add(parent)
+            cross_origin = cross_origin or parent[0] != key[0]
+            flag(parent, request["kind"], child, request["kind"] == "user_input", cross_origin)
+            above = records[parent]
+            parent = (parents.get(parent) if above.get("lineage") in ("subagent", "side_chat")
+                      or above.get("delegated_from") else None)
     return found
 
 
 def public_child_request(entry):
     if not entry:
         return None
-    return {name: entry[name] for name in ("kind", "child_id", "child_title", "count")}
+    return {name: entry[name] for name in ("kind", "child_id", "child_title", "count", "child_origin") if name in entry}
+
+
+def auto_settlement_at(record, prefs, pinned, child, quiet_seconds):
+    """The end of a quiet non-T3 thread's settlement window, if eligible."""
+    if (record["t3"] or pinned or record["phase"] not in ("finished", "idle")
+            or record.get("pending_request") or child):
+        return None
+    unsettled_at = prefs.get("unsettled_at")
+    if not timestamp(unsettled_at) and prefs.get("settled") is False:
+        unsettled_at = prefs.get("updated")  # pre-Wave-C manual unsets had only an update time
+    return max(record["at"], unsettled_at if timestamp(unsettled_at) else 0) + quiet_seconds
 
 
 def status_detail(record, child=None):
@@ -287,7 +344,8 @@ def read_snapshot(path, origin, *, include_milestones=True):
             records[thread_key(record)] = record
     native_actions = data.get("native_actions")
     actions = tuple(action for action in ("settle", "snooze") if action in native_actions) if isinstance(native_actions, list) else None
-    return records, issues, actions
+    environment = data.get("environment_id")
+    return records, issues, actions, environment if identifier(environment, T3_ENVIRONMENT) else None
 
 
 def signature(path):
@@ -327,17 +385,18 @@ def active(record, now):
             or record["t3"] and record["phase"] in ("working", "needs"))
 
 
-def grouped(rows):
+def grouped(rows, candidates):
     """Group by project and connect visible children, even when their own project is absent."""
     rows = sorted(rows, key=lambda row: (not row["pinned"], -row["at"], *thread_key(row)))
     index = {thread_key(row): row for row in rows}
     parents = {}
-    for key, row in index.items():
-        candidate = key[0], row["parent"]
+    for key in index:
+        candidate = candidates.get(key)
+        direct_parent = candidate
         while candidate in parents:
             candidate = parents[candidate]
         if candidate in index and candidate != key:
-            parents[key] = key[0], row["parent"]
+            parents[key] = direct_parent
     projects = defaultdict(list)
     for row in rows:
         row["children"] = []
@@ -350,8 +409,11 @@ def grouped(rows):
 
 
 class Inbox:
-    def __init__(self, root, machine, clock=time.time):
+    def __init__(self, root, machine, clock=time.time, *, auto_settle_after_s=AUTO_SETTLE_AFTER_S):
         self.root, self.machine, self.clock = root, machine, clock
+        self.auto_settle_after_s = (auto_settle_after_s if timestamp(auto_settle_after_s)
+                                    or type(auto_settle_after_s) in (int, float) and auto_settle_after_s == 0
+                                    else AUTO_SETTLE_AFTER_S)
         self.lock = threading.RLock()
         self.organization_locks = WeakValueDictionary()
         self.next_scan = 0
@@ -366,6 +428,8 @@ class Inbox:
         self.devices = {}
         self.lines = OrderedDict()
         self.rollups = {}   # parent key: rolled-up helper request (rolled_up_requests)
+        self.local_rollups = {}
+        self.parents = {}
         self.announced = {}   # key: thread_announcement memory; first sight is a silent baseline
         self.preferences = root / "thread-inbox.json"
 
@@ -421,7 +485,7 @@ class Inbox:
             transitions = []
             for origin in sorted(origins):
                 path = self.root / "thread-registry" / (origin + ".json")
-                old_sig, old_rows, old_issues, old_actions = self.snapshots.get(origin, (None, {}, [], None))
+                old_sig, old_rows, old_issues, _, _ = self.snapshots.get(origin, (None, {}, [], None, None))
                 sig = None
                 try:
                     sig = signature(path)
@@ -430,7 +494,7 @@ class Inbox:
                     if sig and sig == failed_sig and now < retry_at:
                         rows, codes = old_rows, [*old_issues, "snapshot_unavailable"]
                     elif sig and sig != old_sig:
-                        rows, codes, actions = read_snapshot(path, origin)
+                        rows, codes, actions, environment = read_snapshot(path, origin)
                         if codes:
                             missing_terminal = "terminal_unavailable" in codes
                             missing_t3 = any(code != "terminal_unavailable" for code in codes)
@@ -439,7 +503,7 @@ class Inbox:
                                     rows.setdefault(key, old_row)
                         if origin in self.snapshots:
                             transitions.extend(self.transitions(rows, old_rows, now))
-                        self.snapshots[origin] = sig, rows, codes, actions
+                        self.snapshots[origin] = sig, rows, codes, actions, environment
                         self.read_at[origin] = sig[1] / 1e9, now
                         self.failed_reads.pop(origin, None)
                     elif not sig:
@@ -463,20 +527,8 @@ class Inbox:
                 pass
             combined = {key: row for key, row in self.legacy[1].items() if key[0] in origins}
             combined.update(physical)
-            rollups = rolled_up_requests(physical)
-            transitions.extend(self.helper_transitions(rollups, physical, baseline, now))
-            self.rollups = rollups
-            spoken = self.announce(physical, rollups, now)
-            prefs = self.preferences_by_thread()
-            self.remember_wakes(combined, prefs, rollups, now)
-            if transitions:
-                # A snoozed thread stays quiet unless it raised its hand (approval, new question,
-                # helper request or fresh failure); then the transition is spoken at once.
-                transitions = [(event, self.enrich(row, physical[thread_key(row)], rollups, spoken, now))
-                               for event, row in transitions
-                               if not self.snooze(physical[thread_key(row)], prefs.get(thread_key(row), {}), now,
-                                                  rollups.get(thread_key(row)))]
             kept = defaultdict(int)
+            previous_origins = {origin for origin, _ in self.records}
             self.records = {}
             # Reserve space for unanswered and active threads before applying the per-machine cap.
             phase_priority = {"needs": 0, "working": 1}
@@ -485,8 +537,34 @@ class Inbox:
                 if active(row, now) and kept[key[0]] < THREADS_PER_MACHINE:
                     self.records[key] = row
                     kept[key[0]] += 1
+            prefs = self.preferences_by_thread()
+            visible = {key: row for key, row in self.records.items()
+                       if not (row["t3"] and prefs.get(key, {}).get("archived") is True)}
+            environments = {origin: snapshot[4] for origin, snapshot in self.snapshots.items() if snapshot[4]}
+            self.parents = parent_keys(visible, environments)
+            local_parents = {key: parent for key, parent in self.parents.items() if parent[0] == key[0]}
+            rollups = rolled_up_requests(visible, self.parents)
+            local_rollups = (rollups if local_parents == self.parents else rolled_up_requests(visible, local_parents))
+            transitions.extend(self.helper_transitions(local_rollups, self.local_rollups, visible, baseline, now))
+            cross = {key: entry for key, entry in rollups.items() if entry.get("cross_origin")}
+            cross_transitions = self.helper_transitions(cross, self.rollups, visible, baseline | previous_origins, now)
+            self.rollups, self.local_rollups = rollups, local_rollups
+            spoken = self.announce(physical, rollups, now)
+            self.remember_wakes(combined, prefs, rollups, now)
+            events = []
+            for changes, requests, cross_only in ((transitions, local_rollups, False), (cross_transitions, rollups, True)):
+                for event, data in changes:
+                    key = thread_key(data)
+                    record = combined[key]
+                    if self.snooze(record, prefs.get(key, {}), now, requests.get(key)):
+                        continue
+                    event_spoken = spoken if cross_only or key not in cross else {}
+                    payload = self.enrich(data, record, requests, event_spoken, now)
+                    if cross_only:
+                        payload["_cross_origin"] = True
+                    events.append((event, payload))
             self.issues = issues
-            return transitions
+            return events
 
     def transitions(self, rows, old_rows, now):
         changes = []
@@ -508,15 +586,16 @@ class Inbox:
         request = own_request(record)
         return request["kind"] if request else None
 
-    def helper_transitions(self, rollups, rows, baseline, now):
+    def helper_transitions(self, rollups, previous, rows, baseline, now):
         """A hidden helper raising its hand is news on its parent; first sight is a silent baseline."""
         changes = []
         for key, entry in rollups.items():
             parent = rows.get(key)
-            before = self.rollups.get(key)
+            before = previous.get(key)
             if not parent or key[0] not in baseline or own_request(parent):
                 continue
-            if before and all(before[field] == entry[field] for field in ("kind", "child_id", "revision")):
+            if before and all(before.get(field) == entry.get(field)
+                              for field in ("kind", "child_id", "child_origin", "revision", "cross_origin")):
                 continue
             if not -30 <= now - entry["at"] <= 120:
                 continue
@@ -578,9 +657,11 @@ class Inbox:
             now = self.clock()
             origin = filters.get("origin")
             candidates = {key: row for key, row in self.records.items() if origin is None or key[0] == origin}
-            helpers = Counter((key[0], row["parent"]) for key, row in candidates.items()
-                              if row["parent"] and row.get("lineage") in LINEAGES
-                              and row["phase"] in ("working", "needs"))
+            parents = {key: parent for key, parent in self.parents.items() if key in candidates and parent in candidates}
+            helpers = Counter(parent for key, parent in parents.items()
+                              if (candidates[key].get("lineage") in LINEAGES or candidates[key].get("delegated_from"))
+                              and candidates[key]["phase"] in ("working", "needs"))
+            rollups = self.rollups if origin is None else self.local_rollups
             for key, record in candidates.items():
                 prefs = preferences.get(key, {})
                 if prefs.get("archived") is True and record.get("t3"):
@@ -589,7 +670,7 @@ class Inbox:
                 seen = prefs.get("seen", {}).get(device) == record["revision"]
                 # Interrupted and cancelled runs are idle, so they never leave an unseen completion.
                 status = ("done" if seen else "new_reply") if phase == "finished" else "done" if phase == "idle" else phase
-                child = self.rollups.get(key)
+                child = rollups.get(key)
                 detail = status_detail(record, child)
                 if child and status != "needs":
                     status = "needs"   # a helper's approval outranks the parent's own work
@@ -598,12 +679,19 @@ class Inbox:
                        if name not in ("transcript", "milestone", "opening", "progress_eligible", "phase_at",
                                        "run_status", "failed_at", "error_class", "lineage", "native_subagent",
                                        "blocked_on_wait")}
-                if not row["project"] and row["parent"]:
-                    parent = self.records.get((key[0], row["parent"]), {})
-                    row["project"] = parent.get("project", "")
+                parent = parents.get(key)
+                if parent:
+                    if not row["project"]:
+                        row["project"] = candidates[parent]["project"]
+                    if row.get("delegated_from"):
+                        row["delegated_from"] = dict(origin=parent[0], thread=parent[1])
+                elif origin is not None:
+                    row.pop("delegated_from", None)
                 state = self.snooze_state(record, prefs, now, child)
-                row.update(status=status, pinned=self._bridged_pinned(record, prefs, now),
-                           settled=self._bridged_settled(record, prefs, now),
+                pinned = self._bridged_pinned(record, prefs, now)
+                due = auto_settlement_at(record, prefs, pinned, self.rollups.get(key), self.auto_settle_after_s)
+                row.update(status=status, pinned=pinned,
+                           settled=self._bridged_settled(record, prefs, now) or (due is not None and now >= due),
                            snoozed_until=state["snoozed_until"] if state["effective_snoozed"] else None,
                            snoozed_at=state["snoozed_at"], woke_at=state["woke_at"],
                            effective_snoozed=state["effective_snoozed"],
@@ -621,7 +709,7 @@ class Inbox:
                 row["snoozed"] = row["snoozed_until"] is not None
                 if all(row.get(field) == value for field, value in filters.items()):
                     rows.append(row)
-            return dict(projects=grouped(rows), issues=self.issues)
+            return dict(projects=grouped(rows, parents), issues=self.issues)
 
     PENDING_NATIVE_S = 15.0
 
@@ -743,7 +831,7 @@ class Inbox:
         if row.get("parent"):
             session["parent_thread"] = row["parent"]
             session["subagent"] = True
-        elif row.get("subagent") is True:
+        elif row.get("subagent") is True or row.get("delegated_from"):
             session["subagent"] = True
         return session
 
@@ -821,7 +909,7 @@ class Inbox:
             return None
         key = origin, thread
         row = snapshot[1].get(key)
-        if not row or row["parent"] or row.get("subagent") is True or row["settled"]:
+        if not row or row["parent"] or row.get("delegated_from") or row.get("subagent") is True or row["settled"]:
             return None
         missing = bool(codes - {"terminal_unavailable"}) if row["t3"] else "terminal_unavailable" in codes
         if "snapshot_unavailable" in codes or missing:

@@ -55,6 +55,8 @@ def outcome(hub, origin, selected, remove):
         data = privacy.selected_storage(selected, remove=remove, hub_root=hub.root)
         if remove:
             with hub.lock, hub.inbox.lock:
+                if {"events", "inbox", "sessions", "kept_audio"}.intersection(selected):
+                    hub.clear_event_history()
                 if "events" in selected:
                     hub.recent.clear()
                     hub.recent_origins.clear()

@@ -9,7 +9,7 @@ from threading import Lock
 import time
 
 import hub_store as store
-from inbox import revision_key
+from inbox import delegated_reference, revision_key
 from t3watch import OPEN, t3_db
 from t3_text import clean
 
@@ -112,7 +112,9 @@ SELECT t.thread_id, t.title, p.title, t.provider_instance_id, t.default_provider
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.snoozedAt') END,
        CASE WHEN json_valid(t.payload_json) THEN {_LINEAGE} END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.creationSource') END,
-       {{error_class}}, {{reset_at}}, {{blocked}}
+       {{error_class}}, {{reset_at}}, {{blocked}},
+       CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.delegatedFrom.environmentId') END,
+       CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.delegatedFrom.threadId') END
 FROM candidates c JOIN orchestration_v2_projection_threads t ON c.thread_id = t.thread_id
 LEFT JOIN projection_projects p ON t.project_id = p.project_id
 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = coalesce(
@@ -271,7 +273,8 @@ def _pending_request(request, kind, blocking, user_only, created):
 def _record(row):
     (tid, title, project, instance, provider, updated, run, status, requested, completed,
      request, created, model, parent, settled, snoozed, pinned, agent_created,
-     kind, blocking, user_only, snoozed_at, lineage, source, error_class, reset_at, blocked) = row
+     kind, blocking, user_only, snoozed_at, lineage, source, error_class, reset_at, blocked,
+     delegated_origin, delegated_thread) = row
     pending = _pending_request(request, kind, blocking, user_only, created)
     if pending and pending["blocking"]:
         # Only a blocking request needs the user; a request answered by a later message
@@ -288,6 +291,8 @@ def _record(row):
                   model=_label(model), parent=clean_parent,
                   at=max(map(_seconds, (updated, requested, completed, created))), phase=phase,
                   revision=revision_key(revision), settled=settled == "settled", snoozed_until=_seconds(snoozed) or None, t3=True)
+    if ref := delegated_reference({"delegated_from": dict(origin=delegated_origin, thread=delegated_thread)}):
+        result["delegated_from"] = ref
     if phase in ("needs", "working"):
         result["phase_at"] = _seconds(created if phase == "needs" else requested)
     if pinned:
@@ -314,6 +319,20 @@ def _record(row):
     if blocked and phase == "working":
         result["blocked_on_wait"] = True
     return result
+
+
+def environment_id(db):
+    """Read the local T3 identity that remote delegates carry in delegatedFrom."""
+    from t3_media import valid_uuid
+
+    if isinstance(db, Path):
+        try:
+            with db.with_name("environment-id").open(encoding="ascii") as file:
+                identity = file.read(64).strip()
+            if valid_uuid(identity):
+                return identity
+        except (OSError, UnicodeError):
+            pass
 
 
 def _latest_owner_prompt_in_run(con, thread, run_id):

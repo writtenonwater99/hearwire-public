@@ -17,7 +17,12 @@ import hub_routes
 import hub_store as store
 import policy_hub
 import t3_remote
-from test_hub import api, json_reply, legacy_hub, live_sessions
+import test_hub
+from test_hub import json_reply, live_sessions
+
+
+api = test_hub.api
+legacy_hub = test_hub.legacy_hub
 
 
 @pytest.fixture
@@ -148,6 +153,7 @@ def test_desktop_voice_and_language_grant_and_global_events(tray, api, tmp_path,
                 continue
             data = json.loads(next(stream).removeprefix(b"data: "))
             if line.decode().strip() == f"event: {kind}" and all(data.get(key) == value for key, value in fields.items()):
+                assert next(stream) == f"id: {data.pop('sequence')}\n".encode()
                 return data
         pytest.fail(f"the stream closed before delivering {kind}")
 

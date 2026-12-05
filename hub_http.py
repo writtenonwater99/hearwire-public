@@ -1,5 +1,6 @@
 """Connection admission and bounded request framing for the hub."""
 import io
+import json
 import re
 import select
 import socket
@@ -20,6 +21,20 @@ MAX_STREAMS = 16
 # Every hub reply belongs to the device that asked for it: nothing is stored, sniffed or referred.
 SECURITY_HEADERS = (("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
                     ("Cache-Control", "no-store"))
+
+
+def event_cursor(values):
+    """None for an omitted cursor, -1 for an invalid one."""
+    if values is None:
+        return None
+    if len(values) != 1 or not re.fullmatch(r"[0-9]{1,20}", values[0]):
+        return -1
+    return int(values[0])
+
+
+def event_packet(event, data, sequence):
+    payload = json.dumps(dict(data, sequence=sequence))
+    return f"event: {event}\ndata: {payload}\nid: {sequence}\n\n".encode()
 
 
 class BodyError(Exception):

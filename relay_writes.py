@@ -12,6 +12,7 @@ import hub_store as store
 from language import normalize_language
 import speech_policy
 from t3_relay_schema import subagent_schema, t3_reply, text as t3_text_field
+from t3_media import valid_uuid
 from t3_text import clean as t3_clean, event_text as t3_event_text
 from hook.inbox_hook import valid_milestone_text
 
@@ -128,10 +129,11 @@ row = fields("thread at phase revision", thread=thread, at=number, phase=choices
              failed_at=optional(number), error_class=matches(re.compile(r"[a-z][a-z0-9_]{0,39}")),
              limit_reset_at=optional(number), snoozed_at=number,
              lineage=choices("subagent", "side_chat", "workflow_step", "delegated"),
-             native_subagent=boolean, blocked_on_wait=boolean)
+             native_subagent=boolean, blocked_on_wait=boolean,
+             delegated_from=fields("origin thread", origin=device, thread=thread))
 registry = fields("threads", threads=array(400, row),
                   issues=array(20, matches(re.compile(r"[A-Za-z0-9_.-]{1,64}"))),
-                  native_actions=array(2, choices("settle", "snooze")))
+                  native_actions=array(2, choices("settle", "snooze")), environment_id=valid_uuid)
 playback = fields("hook_event_name line origin thread", hook_event_name=choices("PlaybackComplete"),
                   line=group, origin=device, thread=thread, device=device, _mcp_card=group, **stamps)
 played = fields("hook_event_name line text", hook_event_name=choices("PolicyPlayed"), line=group,
