@@ -1,6 +1,17 @@
-"""Supersampled vector brand and OS badges for Home, Compact Strip, and Thread Cards."""
+"""Brand and OS badges for Home, Compact Strip, and Thread Cards.
+
+The artwork is the same set the Mac and iOS apps ship (hearwire-mac Assets.xcassets Brand*/Device*),
+bundled here as 128px PNGs. Full-colour brand marks are drawn as is; monochrome (template) marks keep
+only their alpha and are tinted to the theme ink, like the Mac's template rendering. The drawn PIL
+shapes below remain only for the iPhone badge (no licensable artwork) and if an asset is missing.
+"""
 from functools import lru_cache
 from io import BytesIO
+from pathlib import Path
+
+ASSET_DIR = Path(__file__).resolve().parent / "assets" / "brand_icons"
+FULL_COLOR = frozenset({"claude", "antigravity", "gemini", "deepseek"})
+MONOCHROME = frozenset({"codex", "openai", "ollama", "mac", "windows", "linux"})
 
 
 BRAND_COLORS = {
@@ -17,7 +28,7 @@ BRAND_COLORS = {
 def resolve_brand(agent="", model=""):
     """Map an agent/provider/model string to a canonical brand key, or '' if generic."""
     combined = f"{agent or ''} {model or ''}".lower()
-    if "antigravity" in combined or "agy" in combined.split():
+    if "antigravity" in combined or "agy" in combined.split() or "neon" in combined or "carbon" in combined:
         return "antigravity"
     if "claude" in combined or "anthropic" in combined or "sonnet" in combined or "opus" in combined or "haiku" in combined:
         return "claude"
@@ -39,7 +50,7 @@ def resolve_os(form="", name="", origin=""):
     text = f"{form or ''} {name or ''} {origin or ''}".lower()
     if any(tok in text for tok in ("phone", "iphone", "ios", "ipad", "tablet")):
         return "iphone"
-    if any(tok in text for tok in ("mac", "macos", "darwin", "macbook", "imac")):
+    if any(tok in text for tok in ("mac", "macos", "darwin", "osx", "macbook", "imac")):
         return "mac"
     if any(tok in text for tok in ("linux", "ubuntu", "debian", "arch", "fedora", "server", "vps")):
         return "linux"
@@ -48,8 +59,46 @@ def resolve_os(form="", name="", origin=""):
     return ""
 
 
+def _hex_rgb(value: str) -> tuple[int, int, int]:
+    text = (value or "").lstrip("#")
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    try:
+        return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return (138, 148, 162)
+
+
+@lru_cache(maxsize=256)
+def _asset_png(kind: str, px_size: int, ink_hex: str) -> bytes | None:
+    """Render the bundled artwork for kind at px_size: as is if full-colour, else tinted to ink_hex."""
+    if px_size < 6 or kind not in FULL_COLOR | MONOCHROME:
+        return None
+    path = ASSET_DIR / f"{kind}.png"
+    try:
+        from PIL import Image
+
+        with Image.open(path) as source:
+            art = source.convert("RGBA")
+    except Exception:
+        return None
+    if kind in MONOCHROME:
+        # Downscale the alpha mask alone, then fill it with the ink, so every pixel is exactly ink_hex.
+        mask = art.getchannel("A").resize((px_size, px_size), Image.Resampling.LANCZOS)
+        out = Image.new("RGBA", (px_size, px_size), _hex_rgb(ink_hex) + (0,))
+        out.putalpha(mask)
+    else:
+        out = art.resize((px_size, px_size), Image.Resampling.LANCZOS)
+    buf = BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 @lru_cache(maxsize=128)
 def _render_brand_png(kind: str, px_size: int, fallback_hex: str) -> bytes | None:
+    real = _asset_png(kind, px_size, fallback_hex)
+    if real:
+        return real
     try:
         import math
         from PIL import Image, ImageDraw
@@ -149,6 +198,9 @@ def _render_brand_png(kind: str, px_size: int, fallback_hex: str) -> bytes | Non
 
 @lru_cache(maxsize=128)
 def _render_os_png(kind: str, px_size: int, ink_hex: str) -> bytes | None:
+    real = _asset_png(kind, px_size, ink_hex)
+    if real:
+        return real
     try:
         from PIL import Image, ImageDraw
     except Exception:

@@ -31,7 +31,7 @@ packages = ["locales", "agent_adapters", "desktop", "desktop.windows", "hook"]
 [tool.setuptools.package-data]
 locales = ["*.json", "*.lock"]
 voices = ["*.json"]
-"desktop.windows" = ["Hearwire.ico", "mix_preview_voice.wav", "portrait.png", "silhouette.png", "portrait_assets/*.png", "portrait_assets/*.json"]
+"desktop.windows" = ["Hearwire.ico", "mix_preview_voice.wav", "portrait.png", "silhouette.png", "portrait_assets/*.png", "portrait_assets/*.json", "assets/brand_icons/*.png"]
 
 # Installer: uv sync --locked --inexact --only-group install --no-build
 # Then: uv sync --locked --inexact --no-default-groups --group install --no-build-isolation
