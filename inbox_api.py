@@ -10,7 +10,8 @@ import talkback
 
 PREFIX = "/v1/inbox"
 STATUSES = ("working", "needs", "new_reply", "done")
-FLAGS = ("pinned", "settled", "snoozed")
+FLAGS = ("pinned", "settled", "snoozed", "needs_you")
+DETAILS = ("needs_approval", "needs_input", "waiting", "working", "limited", "failed", "stopped", "done", "ready")
 
 
 def owns(path):
@@ -32,6 +33,8 @@ def filters_for(query):
         if key in FLAGS and value in ("true", "false"):
             filters[key] = value == "true"
         elif key == "status" and value in STATUSES:
+            filters[key] = value
+        elif key == "status_detail" and value in DETAILS:
             filters[key] = value
         elif key == "origin" and identifier(value, store.ID):
             filters[key] = value
@@ -171,6 +174,7 @@ def post(handler, path, obj):
         if not timestamp(until) or not now < until <= now + 30 * 86400:
             raise ValueError("expected a snooze time within 30 days")
         changes["snoozed_until"] = until
+        changes["snoozed_at"] = now   # only a question asked after this wakes the thread early
     applied = False
     if allowed and (inbox.should_delegate(origin, action) or native):
         fields = dict(thread=thread, t3=True, action=action, private=True)
@@ -188,7 +192,7 @@ def post(handler, path, obj):
         if action == "settle":
             changes.update(settled=None, settled_bridge=[revision, bridge_until])
         elif action == "snooze":
-            changes.update(snoozed_until=None, snoozed_bridge=[until, bridge_until])
+            changes.update(snoozed_until=None, snoozed_bridge=[until, bridge_until], snoozed_at=now)
     if action == "settle" and target["phase"] in ("idle", "finished"):
         changes["seen"] = handler.device, revision
     if changes:

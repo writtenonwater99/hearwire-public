@@ -119,7 +119,15 @@ spoken_note = fields("revision at text", revision=label, at=number, text=valid_m
 row = fields("thread at phase revision", thread=thread, at=number, phase=choices("working", "needs", "finished", "idle"),
              revision=label, title=label, project=label, agent=label, model=label, parent=optional(thread),
              pinned=boolean, settled=boolean, t3=boolean, subagent=boolean, snoozed_until=optional(number),
-             transcript=string(500), milestone=spoken_note, opening=spoken_note, progress_eligible=boolean, phase_at=number)
+             transcript=string(500), milestone=spoken_note, opening=spoken_note, progress_eligible=boolean, phase_at=number,
+             pending_request=fields("kind blocking user_only", kind=choices("approval", "user_input"), blocking=boolean,
+                                    user_only=boolean, at=optional(number)),
+             run_status=choices("queued", "preparing", "starting", "running", "waiting", "completed", "failed",
+                                "interrupted", "cancelled", "rolled_back"),
+             failed_at=optional(number), error_class=matches(re.compile(r"[a-z][a-z0-9_]{0,39}")),
+             limit_reset_at=optional(number), snoozed_at=number,
+             lineage=choices("subagent", "side_chat", "workflow_step", "delegated"),
+             native_subagent=boolean, blocked_on_wait=boolean)
 registry = fields("threads", threads=array(400, row),
                   issues=array(20, matches(re.compile(r"[A-Za-z0-9_.-]{1,64}"))),
                   native_actions=array(2, choices("settle", "snooze")))

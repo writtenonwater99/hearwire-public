@@ -146,8 +146,9 @@ def _snapshot(reader, state, observed, timing=None):
     except Exception:
         threads, problems = [], ["t3_unavailable"]
     issues.extend(p for p in problems if isinstance(p, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", p))
+    from inbox import CONFIRMATION_FIELDS
     fields = ("thread", "title", "project", "agent", "model", "parent", "at", "phase", "phase_at",
-              "revision", "pinned", "settled", "snoozed_until")
+              "revision", "pinned", "settled", "snoozed_until", *CONFIRMATION_FIELDS)
     for item in threads[:inbox_hook.LIMIT]:
         if not isinstance(item.get("thread"), str) or not inbox_hook.ID.fullmatch(item["thread"]):
             continue
@@ -309,8 +310,9 @@ def start_remote(ssh, host, directory, origin):
         nonlocal legacy_until
         if relay_client.enabled():
             data = json.loads(body)
-            extended = any("progress_eligible" in row or "milestone" in row or "phase_at" in row or "opening" in row
-                           for row in data["threads"])
+            from inbox import CONFIRMATION_FIELDS
+            legacy_fields = ("milestone", "opening", "progress_eligible", "phase_at", *CONFIRMATION_FIELDS)
+            extended = any(field in row for row in data["threads"] for field in legacy_fields)
             if not extended or time.monotonic() >= legacy_until:
                 try:
                     relay_client.request([*ssh, host], "registry", data, timeout=30)
@@ -321,10 +323,8 @@ def start_remote(ssh, host, directory, origin):
             # An older broker strictly validates this snapshot. Preserve ordinary
             # lifecycle, and only remember the downgrade after a successful retry.
             for row in data["threads"]:
-                row.pop("milestone", None)
-                row.pop("opening", None)
-                row.pop("progress_eligible", None)
-                row.pop("phase_at", None)
+                for field in legacy_fields:
+                    row.pop(field, None)
             relay_client.request([*ssh, host], "registry", data, timeout=30)
             if time.monotonic() >= legacy_until:
                 legacy_until = time.monotonic() + 300

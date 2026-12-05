@@ -1,6 +1,7 @@
 """Bounded thread snapshots and durable inbox preferences on the hub."""
 
 from collections import OrderedDict, defaultdict
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -18,6 +19,22 @@ PREFERENCES_MAX = 4096
 READERS_MAX = 16
 PHASES = ("working", "needs", "finished", "idle")
 ISSUE = re.compile(r"[a-z][a-z0-9_-]{0,79}")
+ERROR_CLASS = re.compile(r"[a-z][a-z0-9_]{0,39}")
+REQUEST_KINDS = ("approval", "user_input")
+RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting", "completed", "failed",
+                "interrupted", "cancelled", "rolled_back")
+OPEN_RUNS = ("queued", "preparing", "starting", "running", "waiting")
+LINEAGES = ("subagent", "side_chat", "workflow_step", "delegated")
+# Registry fields an origin adds for the confirmation core. Older brokers reject them, so the
+# relay strips exactly these on a downgrade; the hub derives the public fields from them.
+CONFIRMATION_FIELDS = ("pending_request", "run_status", "failed_at", "error_class", "limit_reset_at",
+                       "snoozed_at", "lineage", "native_subagent", "blocked_on_wait")
+# T3 threadStatus.ts ladder, highest first.
+STATUS_LADDER = ("needs_approval", "needs_input", "waiting", "working", "limited", "failed", "stopped",
+                 "done", "ready")
+STATUS_TEXT = dict(needs_approval="Needs approval", needs_input="Needs your input", waiting="Waiting on helpers",
+                   working="Working", limited="Limited", failed="Failed", stopped="Stopped", done="Done",
+                   ready="Ready")
 
 
 def timestamp(value):
@@ -66,6 +83,7 @@ def clean_thread(raw, origin):
     transcript = raw.get("transcript")
     if not result["t3"] and isinstance(transcript, str) and 0 < len(transcript) <= 500 and "\0" not in transcript:
         result["transcript"] = transcript
+    clean_confirmation(raw, result)
     for field in ("milestone", "opening"):
         note = raw.get(field)
         if phase == "working" and isinstance(note, dict) and note.get("revision") == revision:
@@ -73,6 +91,176 @@ def clean_thread(raw, origin):
             if timestamp(note.get("at")) and valid_milestone_text(note.get("text")):
                 result[field] = dict(at=note["at"], text=note["text"], revision=revision)
     return result
+
+
+def clean_confirmation(raw, result):
+    """Copy the validated request, run and lineage facts an origin reported (all optional)."""
+    request = raw.get("pending_request")
+    if (isinstance(request, dict) and request.get("kind") in REQUEST_KINDS
+            and type(request.get("blocking")) is bool and type(request.get("user_only")) is bool):
+        at = request.get("at")
+        result["pending_request"] = dict(kind=request["kind"], blocking=request["blocking"],
+                                         user_only=request["user_only"], at=at if timestamp(at) else None)
+    status = raw.get("run_status")
+    if status in RUN_STATUSES:
+        result["run_status"] = status
+        if status == "failed":
+            result["failed_at"] = raw["failed_at"] if timestamp(raw.get("failed_at")) else None
+            if identifier(raw.get("error_class"), ERROR_CLASS):
+                result["error_class"] = raw["error_class"]
+                reset = raw.get("limit_reset_at")
+                if raw["error_class"] == "usage_limit" and timestamp(reset):
+                    result["limit_reset_at"] = reset
+    if timestamp(raw.get("snoozed_at")):
+        result["snoozed_at"] = raw["snoozed_at"]
+    if raw.get("lineage") in LINEAGES:
+        result["lineage"] = raw["lineage"]
+        if raw.get("native_subagent") is True and raw["lineage"] == "subagent":
+            result["native_subagent"] = True
+    if raw.get("blocked_on_wait") is True and result["phase"] == "working":
+        result["blocked_on_wait"] = True
+
+
+def own_request(record):
+    """The thread's own request that needs the user, or None. Non-blocking requests never count."""
+    request = record.get("pending_request")
+    if record["phase"] != "needs" or (request is not None and not request["blocking"]):
+        return None
+    # Rows from hooks predate typed requests: a terminal "needs" waits for the user's input.
+    return request or dict(kind="user_input", blocking=True, user_only=False, at=record.get("phase_at") or None)
+
+
+def _child_live(child):
+    status = child.get("run_status")
+    return status in OPEN_RUNS if status is not None else child["phase"] in ("working", "needs")
+
+
+def rolled_up_requests(records):
+    """T3 pendingSubagentRequestsByThread (threadShell.ts) over one hub's records.
+
+    A live subagent's approval or user-only card is flagged on every ancestor up its subagent
+    or side-chat chain. A plain subagent question is answered by the coordinator, so it never
+    rolls up. A side chat asks its user directly, so its questions flag its parent as well.
+    Provider-native subagents ask on their parent and are skipped. Returns
+    {parent key: dict(kind, child_id, child_title, count, user_only, at)}."""
+    found = {}
+
+    def flag(key, kind, child, user_only):
+        current = found.get(key)
+        entry = dict(kind=kind, child_id=child["thread"], child_title=child["title"] or child["project"],
+                     user_only=user_only, at=child["pending_request"]["at"] or child["at"])
+        if current is None:
+            found[key] = dict(entry, count=1)
+            return
+        current["count"] += 1
+        if current["kind"] != "approval" and kind == "approval":
+            current.update(entry)
+
+    for key, child in sorted(records.items(), key=lambda item: (-item[1]["at"], item[0])):
+        request, parent, lineage = child.get("pending_request"), child.get("parent"), child.get("lineage")
+        if not parent or not request or not request["blocking"] or child["phase"] != "needs":
+            continue
+        if lineage == "side_chat":
+            flag((key[0], parent), request["kind"], child, False)
+            continue
+        if lineage != "subagent" or child.get("native_subagent") or not _child_live(child):
+            continue
+        if request["kind"] == "user_input" and not request["user_only"]:
+            continue  # The coordinator answers child questions; approvals and user-only cards need the user.
+        seen = {key}
+        parent_key = key[0], parent
+        while parent_key[1] and parent_key not in seen:
+            seen.add(parent_key)
+            flag(parent_key, request["kind"], child, request["kind"] == "user_input")
+            above = records.get(parent_key)
+            parent_key = (key[0], above["parent"] if above and above.get("lineage") in ("subagent", "side_chat")
+                          else None)
+    return found
+
+
+def public_child_request(entry):
+    if not entry:
+        return None
+    return {name: entry[name] for name in ("kind", "child_id", "child_title", "count")}
+
+
+def status_detail(record, child=None):
+    """Canonical status (T3 threadStatus.ts): approval > input > waiting > working > limited >
+    failed > stopped > done > ready. A raised child hand outranks the parent's own work."""
+    own = own_request(record)
+    if (own and own["kind"] == "approval") or (child and child["kind"] == "approval"):
+        return "needs_approval"
+    if own or child:
+        return "needs_input"
+    if record["phase"] == "working":
+        return "waiting" if record.get("blocked_on_wait") else "working"
+    run = record.get("run_status")
+    if run == "failed":
+        return "limited" if record.get("error_class") == "usage_limit" else "failed"
+    if run in ("interrupted", "cancelled"):
+        return "stopped"
+    if record["phase"] == "finished":
+        return "done"
+    return "ready"
+
+
+def clock_text(at, now):
+    moment = datetime.fromtimestamp(at)
+    hour = moment.hour % 12 or 12
+    text = f"{hour}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
+    if moment.date() != datetime.fromtimestamp(now).date():
+        text = f"{moment.strftime('%a')} {text}"
+    return text
+
+
+def status_text(detail, record, now):
+    if detail == "limited" and timestamp(record.get("limit_reset_at")):
+        return "Limited until " + clock_text(record["limit_reset_at"], now)
+    return STATUS_TEXT[detail]
+
+
+def spoken_status(record, detail, child, now):
+    """The words for a transition: a helper raising its hand speaks on its parent."""
+    name = record.get("title") or record.get("project") or "A thread"
+    if child and detail in ("needs_approval", "needs_input") and not own_request(record):
+        need = "needs approval" if child["kind"] == "approval" else "needs your input"
+        return f"{name} — a helper {need}"
+    return f"{name} — {status_text(detail, record, now)}"
+
+
+def raised_hand_at(record, child, snoozed_at):
+    """T3 threadRaisedHandWhileSnoozed + threadWokeAt (threadSettled.ts): when a snoozed thread
+    raised its hand, or None. Only a request for the user or a fresh failure ends a snooze early;
+    a completed run never does. Snoozing an existing question means "ask me later"."""
+    request = record.get("pending_request")
+    own = own_request(record) if request else None
+    if own and own["kind"] != "user_input":
+        return own["at"] or snoozed_at or record["at"]
+    if own and (snoozed_at is None or own["at"] is None or own["at"] > snoozed_at):
+        return own["at"] or record["at"]
+    if child:
+        return child.get("at") or record["at"]
+    if record.get("run_status") == "failed":
+        failed = record.get("failed_at")
+        if snoozed_at is None or (failed is not None and failed > snoozed_at):
+            return failed or record["at"]
+    return None
+
+
+def _run_id(revision):
+    for prefix in ("working:", "run:"):
+        if revision.startswith(prefix):
+            return revision[len(prefix):].split(":", 1)[0] or None
+    return None
+
+
+def activity_snapshot(record, detail):
+    """One thread's activity for thread_announcement.next_thread_announcement."""
+    status = {"needs_approval": "approval", "needs_input": "input"}.get(
+        detail, "working" if record["phase"] == "working" else "idle")
+    run_status = record.get("run_status") or {"working": "running", "finished": "completed"}.get(record["phase"])
+    return dict(status=status, request_id=record["revision"] if status in ("approval", "input") else None,
+                run_id=_run_id(record["revision"]), run_status=run_status)
 
 
 def thread_key(record):
@@ -175,6 +363,8 @@ class Inbox:
         self.issues = []
         self.devices = {}
         self.lines = OrderedDict()
+        self.rollups = {}   # parent key: rolled-up helper request (rolled_up_requests)
+        self.announced = {}   # key: thread_announcement memory; first sight is a silent baseline
         self.preferences = root / "thread-inbox.json"
 
     # A registry republished between full scans is read on the next hub tick (at most
@@ -216,6 +406,7 @@ class Inbox:
             self.snapshots = {key: value for key, value in self.snapshots.items() if key in origins}
             self.failed_reads = {key: value for key, value in self.failed_reads.items() if key in origins}
             self.scanned = {}
+            baseline = set(self.snapshots)   # origins seen before: their changes are news
             physical = {}
             issues = []
             transitions = []
@@ -263,10 +454,18 @@ class Inbox:
                 pass
             combined = {key: row for key, row in self.legacy[1].items() if key[0] in origins}
             combined.update(physical)
+            rollups = rolled_up_requests(physical)
+            transitions.extend(self.helper_transitions(rollups, physical, baseline, now))
+            self.rollups = rollups
+            spoken = self.announce(physical, rollups, now)
             if transitions:
                 prefs = self.preferences_by_thread()
-                transitions = [(event, row) for event, row in transitions
-                               if not self.snooze(physical[thread_key(row)], prefs.get(thread_key(row), {}), now)]
+                # A snoozed thread stays quiet unless it raised its hand (approval, new question,
+                # helper request or fresh failure); then the transition is spoken at once.
+                transitions = [(event, self.enrich(row, physical[thread_key(row)], rollups, spoken, now))
+                               for event, row in transitions
+                               if not self.snooze(physical[thread_key(row)], prefs.get(thread_key(row), {}), now,
+                                                  rollups.get(thread_key(row)))]
             kept = defaultdict(int)
             self.records = {}
             # Reserve space for unanswered and active threads before applying the per-machine cap.
@@ -293,6 +492,52 @@ class Inbox:
                             ("origin", "thread", "title", "project", "agent", "at", "revision", "phase")}))
         return changes
 
+    def helper_transitions(self, rollups, rows, baseline, now):
+        """A hidden helper raising its hand is news on its parent; first sight is a silent baseline."""
+        changes = []
+        for key, entry in rollups.items():
+            parent = rows.get(key)
+            before = self.rollups.get(key)
+            if (not parent or key[0] not in baseline or own_request(parent)
+                    or (before and (before["kind"], before["child_id"]) == (entry["kind"], entry["child_id"]))):
+                continue
+            if not -30 <= now - entry["at"] <= 120:
+                continue
+            data = {name: parent[name] for name in ("origin", "thread", "title", "project", "agent", "at", "revision")}
+            changes.append(("needs", dict(data, phase="needs", at=max(parent["at"], entry["at"]))))
+        return changes
+
+    def announce(self, rows, rollups, now):
+        """Port of T3 nextThreadAnnouncement: what a listener should hear for each thread now."""
+        import thread_announcement   # lazy: owner-ssh status ships inbox.py on its own
+
+        spoken = {}
+        memory = {}
+        for key, record in rows.items():
+            snapshot = activity_snapshot(record, status_detail(record, rollups.get(key)))
+            memory[key], text = thread_announcement.next_thread_announcement(self.announced.get(key), snapshot)
+            if text:
+                spoken[key] = text
+        self.announced = memory
+        return spoken
+
+    @staticmethod
+    def enrich(data, record, rollups, spoken, now):
+        """Add the canonical status and the words to say to a transition event."""
+        key = thread_key(record)
+        child = rollups.get(key)
+        detail = status_detail(record, child)
+        request = own_request(record)
+        data = dict(data, status_detail=detail, needs_you=detail in ("needs_approval", "needs_input"),
+                    spoken=spoken_status(record, detail, child, now))
+        if request:
+            data["request_kind"] = request["kind"]
+        if child:
+            data["child_request"] = public_child_request(child)
+        if key in spoken:
+            data["announcement"] = spoken[key]
+        return data
+
     def preferences_by_thread(self):
         try:
             entries = store.records(self.root, self.preferences.name, [])
@@ -317,17 +562,34 @@ class Inbox:
                     continue
                 phase = record["phase"]
                 seen = prefs.get("seen", {}).get(device) == record["revision"]
+                # Interrupted and cancelled runs are idle, so they never leave an unseen completion.
                 status = ("done" if seen else "new_reply") if phase == "finished" else "done" if phase == "idle" else phase
+                child = self.rollups.get(key)
+                detail = status_detail(record, child)
+                if child and status != "needs":
+                    status = "needs"   # a helper's approval outranks the parent's own work
                 device_info = self.devices.get(key[0], {})
                 row = {name: value for name, value in record.items()
-                       if name not in ("transcript", "milestone", "opening", "progress_eligible", "phase_at")}
+                       if name not in ("transcript", "milestone", "opening", "progress_eligible", "phase_at",
+                                       "run_status", "failed_at", "error_class", "lineage", "native_subagent",
+                                       "blocked_on_wait")}
                 if not row["project"] and row["parent"]:
                     parent = self.records.get((key[0], row["parent"]), {})
                     row["project"] = parent.get("project", "")
-                snooze = self.snooze(record, prefs, now)
+                state = self.snooze_state(record, prefs, now, child)
                 row.update(status=status, pinned=self._bridged_pinned(record, prefs, now),
                            settled=self._bridged_settled(record, prefs, now),
-                           snoozed_until=snooze,
+                           snoozed_until=state["snoozed_until"] if state["effective_snoozed"] else None,
+                           snoozed_at=state["snoozed_at"], woke_at=state["woke_at"],
+                           effective_snoozed=state["effective_snoozed"],
+                           pending_request=record.get("pending_request"),
+                           child_request=public_child_request(child),
+                           status_detail=detail, status_text=status_text(detail, record, now),
+                           needs_you=detail in ("needs_approval", "needs_input"),
+                           limit_reset_at=record.get("limit_reset_at") if detail == "limited" else None,
+                           blocked_on_wait=record.get("blocked_on_wait") is True,
+                           helpers_count=self._helpers(key),
+                           can_message=not record.get("native_subagent"),
                            machine=device_info.get("name") or key[0],
                            online=True if key[0] == self.machine else device_info.get("online"),
                            readable=bool(record["t3"] or record.get("transcript") or key[1].startswith("local:")))
@@ -358,8 +620,31 @@ class Inbox:
             return bridge[0]
         return record.get("pinned", False)
 
+    def _helpers(self, key):
+        """Live hidden helpers (subagents, side chats, workflow steps) working under this thread."""
+        return sum(1 for (origin, _), row in self.records.items()
+                   if origin == key[0] and row["parent"] == key[1] and row.get("lineage") in LINEAGES
+                   and row["phase"] in ("working", "needs"))
+
+    @classmethod
+    def snooze_state(cls, record, prefs, now, child=None):
+        """T3 effectiveSnoozed: a snooze holds until its time unless the thread raised its hand."""
+        until = cls._snoozed_until(record, prefs, now)
+        local_at = prefs.get("snoozed_at")
+        stamps = [at for at in (record.get("snoozed_at"), local_at) if timestamp(at)]
+        snoozed_at = max(stamps) if stamps else None
+        woke = raised_hand_at(record, child, snoozed_at) if until is not None else None
+        return dict(snoozed_until=until, snoozed_at=snoozed_at if until is not None else None,
+                    effective_snoozed=until is not None and woke is None, woke_at=woke)
+
+    @classmethod
+    def snooze(cls, record, prefs, now, child=None):
+        """The effective snooze time, or None when not snoozed or woken early by a raised hand."""
+        state = cls.snooze_state(record, prefs, now, child)
+        return state["snoozed_until"] if state["effective_snoozed"] else None
+
     @staticmethod
-    def snooze(record, prefs, now):
+    def _snoozed_until(record, prefs, now):
         local = prefs.get("snoozed_until")
         bridge = prefs.get("snoozed_bridge")
         has_bridge = (isinstance(bridge, (list, tuple)) and len(bridge) == 2
@@ -480,7 +765,8 @@ class Inbox:
         if preferences is None:
             preferences = self.preferences_by_thread()
         pref = preferences.get(key, {})
-        if pref.get("archived") or self._bridged_settled(row, pref, now) or self.snooze(row, pref, now):
+        if (pref.get("archived") or self._bridged_settled(row, pref, now)
+                or self.snooze(row, pref, now, self.rollups.get(key))):
             return None
         return row
 

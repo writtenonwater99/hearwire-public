@@ -3,6 +3,7 @@ import base64
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 from threading import Lock
 import time
@@ -19,13 +20,64 @@ PROMPT_FALLBACK_WINDOW_S = 25.0
 IDENTITY_BUDGET_S = .1
 IDENTITY_STEPS = 1000   # SQLite VM steps between budget checks
 IDENTITY_TRIES = 2
+RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting", "completed", "failed",
+                "interrupted", "cancelled", "rolled_back")
+LINEAGES = ("subagent", "side_chat", "workflow_step", "delegated")
+HIDDEN_LINEAGES = ("subagent", "side_chat", "workflow_step")
+ERROR_CLASS = re.compile(r"[a-z][a-z0-9_]{0,39}")
 # Literal statuses match T3's partial recovery index predicate.
 _OPEN = ", ".join(repr(status) for status in OPEN)
+# Subagents, side chats and workflow steps live inside their parent's view, never in thread
+# lists (T3 isListedThreadLineage, orchestrationV2.ts).
+_PARENT = """COALESCE(
+           CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                  OR json_extract(t.payload_json, '$.lineage.sideChat') = 1
+                  OR json_extract(t.payload_json, '$.lineage.workflowStep') = 1
+                THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
+           json_extract(t.payload_json, '$.delegatedFrom.threadId'),
+           json_extract(t.payload_json, '$.workflowRun.runId'))"""
+_AGENT_CREATED = """(
+           json_extract(t.payload_json, '$.createdBy') = 'agent'
+           OR json_extract(t.payload_json, '$.creationSource') IN ('mcp', 'provider', 'server')
+           OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+           OR json_extract(t.payload_json, '$.lineage.sideChat') = 1
+           OR json_extract(t.payload_json, '$.lineage.workflowStep') = 1
+           OR json_type(t.payload_json, '$.delegatedFrom') = 'object'
+           OR json_type(t.payload_json, '$.workflowRun') = 'object')"""
+_LINEAGE = """CASE
+           WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent' THEN 'subagent'
+           WHEN json_extract(t.payload_json, '$.lineage.sideChat') = 1 THEN 'side_chat'
+           WHEN json_extract(t.payload_json, '$.lineage.workflowStep') = 1 THEN 'workflow_step'
+           WHEN json_type(t.payload_json, '$.delegatedFrom') = 'object' THEN 'delegated' END"""
+# T3 ProjectionStore pendingRuntimeRequestSummary: a request answered by a later message
+# (responseCapability "message") does not block the run. auth_refresh is never the user's.
+_BLOCKING = """(CASE WHEN json_valid({q}.payload_json)
+            THEN coalesce(json_extract({q}.payload_json, '$.responseCapability.type'), '') != 'message'
+            ELSE 1 END)"""
+# blockedOnThreadWait (orchestrationV2PendingBackgroundWork.ts): the running run's only live
+# execution items are waits on other threads.
+_WAIT_ITEM = """(i.type = 'dynamic_tool' AND (
+            json_extract(i.payload_json, '$.toolName') GLOB '*t3_thread_wait'
+            OR (json_extract(i.payload_json, '$.toolName') GLOB '*delegate_task'
+                AND json_extract(i.payload_json, '$.input.mode') = 'wait')))"""
+_BLOCKED = f"""CASE WHEN r.status = 'running' THEN (
+       EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
+               WHERE i.run_id = r.run_id AND i.status IN ('running', 'waiting') AND {_WAIT_ITEM})
+       AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
+               WHERE i.run_id = r.run_id AND i.status IN ('running', 'waiting')
+                 AND i.type IN ('command_execution', 'dynamic_tool', 'subagent', 'file_change',
+                                'file_search', 'web_search', 'compaction')
+                 AND NOT (i.type = 'subagent' AND json_extract(i.payload_json, '$.origin') = 'app_owned')
+                 AND NOT {_WAIT_ITEM})) END"""
+_FAILURE = """CASE WHEN r.status = 'failed' THEN (
+       SELECT json_extract(i.payload_json, '$.failure.{field}') FROM orchestration_v2_projection_turn_items i
+       WHERE i.run_id = r.run_id AND i.type = 'error' AND json_valid(i.payload_json)
+       ORDER BY i.ordinal DESC LIMIT 1) END"""
 _QUERY = f"""
 WITH active(thread_id, priority) AS (
     SELECT DISTINCT thread_id, 2 FROM orchestration_v2_projection_runs WHERE status IN ({_OPEN})
     UNION ALL
-    SELECT DISTINCT thread_id, 3 FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'
+    SELECT DISTINCT thread_id, 3 FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'{{req_filter}}
 ), recent AS (
     SELECT thread_id, updated_at FROM orchestration_v2_projection_threads
     WHERE deleted_at IS NULL AND archived_at IS NULL AND updated_at >= :since
@@ -51,20 +103,16 @@ SELECT t.thread_id, t.title, p.title, t.provider_instance_id, t.default_provider
        t.updated_at, r.run_id, r.status, {{phase_start}}, r.completed_at,
        q.runtime_request_id, q.created_at,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.modelSelection.model') END,
-       CASE WHEN json_valid(t.payload_json) THEN COALESCE(
-           CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-           json_extract(t.payload_json, '$.delegatedFrom.threadId'),
-           json_extract(t.payload_json, '$.workflowRun.runId')) END,
+       CASE WHEN json_valid(t.payload_json) THEN {_PARENT} END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledOverride') END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.snoozedUntil') END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.pinnedAt') END,
-       CASE WHEN json_valid(t.payload_json) THEN (
-           json_extract(t.payload_json, '$.createdBy') = 'agent'
-           OR json_extract(t.payload_json, '$.creationSource') IN ('mcp', 'provider', 'server')
-           OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-           OR json_type(t.payload_json, '$.delegatedFrom') = 'object'
-           OR json_type(t.payload_json, '$.workflowRun') = 'object') ELSE 0 END
+       CASE WHEN json_valid(t.payload_json) THEN {_AGENT_CREATED} ELSE 0 END,
+       {{req_kind}}, {{req_blocking}}, {{req_user_only}},
+       CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.snoozedAt') END,
+       CASE WHEN json_valid(t.payload_json) THEN {_LINEAGE} END,
+       CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.creationSource') END,
+       {{error_class}}, {{reset_at}}, {{blocked}}
 FROM candidates c JOIN orchestration_v2_projection_threads t ON c.thread_id = t.thread_id
 LEFT JOIN projection_projects p ON t.project_id = p.project_id
 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = coalesce(
@@ -72,11 +120,11 @@ LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = coalesce(
      WHERE thread_id = t.thread_id AND status IN ({_OPEN})
      ORDER BY (status IN ('running','waiting')) DESC, ordinal DESC LIMIT 1),
     (SELECT run_id FROM orchestration_v2_projection_runs
-     WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1))
+     WHERE thread_id = t.thread_id{{run_skip}} ORDER BY ordinal DESC LIMIT 1))
 LEFT JOIN orchestration_v2_projection_runtime_requests q ON q.runtime_request_id = (
-    SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests
-    WHERE thread_id = t.thread_id AND status = 'pending'
-    ORDER BY created_at DESC, runtime_request_id DESC LIMIT 1)
+    SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests rq
+    WHERE thread_id = t.thread_id AND status = 'pending'{{req_filter}}
+    ORDER BY {{req_rank}} DESC, created_at DESC, runtime_request_id DESC LIMIT 1)
 """
 
 # Look only at the latest items on the foreground run. Provider-turn and attempt
@@ -192,8 +240,8 @@ def _label(value, fallback=""):
     return " ".join(clean(value, 160).split()) or fallback
 
 
-def _is_subagent(tid, parent, agent_created):
-    if parent:
+def _is_subagent(tid, parent, agent_created, lineage=None):
+    if parent or lineage in HIDDEN_LINEAGES:
         return True
     lowered = tid.lower() if isinstance(tid, str) else ""
     if lowered.startswith(("thread:subagent:", "thread:delegated-task:")) or "delegated-task" in lowered or "remote-delegate" in lowered:
@@ -205,10 +253,23 @@ def _is_subagent(tid, parent, agent_created):
     return not quiet.is_phone_thread(tid)
 
 
+def _pending_request(request, kind, blocking, user_only, created):
+    """The thread's own pending request, kind preserved (T3: anything but user_input is an approval)."""
+    if not request:
+        return None
+    return dict(kind="user_input" if kind == "user_input" else "approval",
+                blocking=blocking is None or bool(blocking), user_only=user_only in (1, True),
+                at=_seconds(created) or None)
+
+
 def _record(row):
     (tid, title, project, instance, provider, updated, run, status, requested, completed,
-     request, created, model, parent, settled, snoozed, pinned, agent_created) = row
-    if request:
+     request, created, model, parent, settled, snoozed, pinned, agent_created,
+     kind, blocking, user_only, snoozed_at, lineage, source, error_class, reset_at, blocked) = row
+    pending = _pending_request(request, kind, blocking, user_only, created)
+    if pending and pending["blocking"]:
+        # Only a blocking request needs the user; a request answered by a later message
+        # (responseCapability "message") leaves the run's own status in charge.
         phase, revision = "needs", f"request:{request}"
     elif status in OPEN:
         phase, revision = "working", f"working:{run}"
@@ -222,11 +283,30 @@ def _record(row):
                   at=max(map(_seconds, (updated, requested, completed, created))), phase=phase,
                   revision=revision_key(revision), settled=settled == "settled", snoozed_until=_seconds(snoozed) or None, t3=True)
     if phase in ("needs", "working"):
-        result["phase_at"] = _seconds(created if request else requested)
+        result["phase_at"] = _seconds(created if phase == "needs" else requested)
     if pinned:
         result["pinned"] = True
-    if not clean_parent and _is_subagent(tid, None, agent_created):
+    if not clean_parent and _is_subagent(tid, None, agent_created, lineage):
         result["subagent"] = True
+    if pending:
+        result["pending_request"] = pending
+    if isinstance(status, str) and status in RUN_STATUSES:
+        result["run_status"] = status
+        if status == "failed":
+            result["failed_at"] = _seconds(completed) or _seconds(requested) or None
+            if isinstance(error_class, str) and ERROR_CLASS.fullmatch(error_class):
+                result["error_class"] = error_class
+                if error_class == "usage_limit":
+                    result["limit_reset_at"] = _seconds(reset_at) or None
+    if _seconds(snoozed_at):
+        result["snoozed_at"] = _seconds(snoozed_at)
+    if lineage in LINEAGES:
+        result["lineage"] = lineage
+        # Provider-native children cannot receive messages; T3 delegate_task children can.
+        if lineage == "subagent" and source == "provider":
+            result["native_subagent"] = True
+    if blocked and phase == "working":
+        result["blocked_on_wait"] = True
     return result
 
 
@@ -271,6 +351,29 @@ def _latest_owner_prompt_in_run(con, thread, run_id):
     return None
 
 
+def _query_parts(runs, requests, items, known):
+    """SQL fragments for the columns this projection has. Older schemas keep working."""
+    started = ("started_at" if "started_at" in runs
+               else "json_extract(payload_json, '$.startedAt')" if "payload_json" in runs else None)
+    has_kind = "kind" in requests
+    has_payload = "payload_json" in requests
+    has_items = {"run_id", "type", "status", "payload_json", "ordinal"} <= items
+    return dict(
+        # A queued message cancelled before it ran is not the thread's latest run
+        # (T3 announcedRun / latestExecutedRun).
+        run_skip=f" AND NOT (status = 'cancelled' AND {started} IS NULL)" if started else "",
+        req_filter=" AND kind IS NOT 'auth_refresh'" if has_kind else "",
+        req_rank=_BLOCKING.format(q="rq") if has_payload else "1",
+        req_kind="q.kind" if has_kind else "NULL",
+        req_blocking=_BLOCKING.format(q="q") if has_payload else "NULL",
+        req_user_only=("CASE WHEN json_valid(q.payload_json) THEN json_extract(q.payload_json, '$.userOnly') END"
+                       if has_payload else "NULL"),
+        error_class=_FAILURE.format(field="class") if has_items else "NULL",
+        reset_at=_FAILURE.format(field="resetAt") if has_items else "NULL",
+        blocked=_BLOCKED if has_items else "NULL",
+    )
+
+
 class Reader:
     def __init__(self, db=None):
         self.db = Path(db or t3_db()).absolute()
@@ -284,6 +387,7 @@ class Reader:
         self._message_updates = False
         self._item_updates = False
         self._phase_start = "r.requested_at"
+        self._query_parts = _query_parts(set(), set(), set(), False)
         self.opening_timing = {}
         self._lock = Lock()
 
@@ -537,6 +641,11 @@ class Reader:
                         self._phase_start = "coalesce(json_extract(r.payload_json, '$.startedAt'), r.requested_at)"
                     else:
                         self._phase_start = "r.requested_at"
+                    requests = {row[1] for row in self._con.execute(
+                        "PRAGMA table_info(orchestration_v2_projection_runtime_requests)")}
+                    items = {row[1] for row in self._con.execute(
+                        "PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+                    self._query_parts = _query_parts(columns, requests, items, True)
                     self._identity = identity
                 version = self._con.execute("PRAGMA data_version").fetchone()[0]
                 cutoff = time.time() - AGE
@@ -546,8 +655,11 @@ class Reader:
                     deadline = time.monotonic() + 1
                     self._con.set_progress_handler(lambda: time.monotonic() >= deadline, 10000)
                     try:
-                        rows = self._con.execute(_QUERY.format(phase_start=self._phase_start), {"since": since}).fetchall()
-                        self._working_runs = {r[0]: r[6] for r in rows if r[7] in OPEN and not r[10]}
+                        query = _QUERY.format(phase_start=self._phase_start, **self._query_parts)
+                        rows = self._con.execute(query, {"since": since}).fetchall()
+                        # A non-blocking request leaves its run working; only a blocking one replaces it.
+                        self._working_runs = {r[0]: r[6] for r in rows
+                                              if r[7] in OPEN and not (r[10] and (r[19] is None or r[19]))}
                         records = sorted(map(_record, rows),
                                          key=lambda r: (r["at"], r["thread"]), reverse=True)
                         working_prompts, prompt_runs = {}, {}
@@ -603,28 +715,20 @@ _INVENTORY_QUERY = """
 SELECT t.thread_id, t.title, p.title, t.provider_instance_id, t.default_provider,
        t.updated_at, t.archived_at,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.modelSelection.model') END,
-       CASE WHEN json_valid(t.payload_json) THEN COALESCE(
-           CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-           json_extract(t.payload_json, '$.delegatedFrom.threadId'),
-           json_extract(t.payload_json, '$.workflowRun.runId')) END,
+       CASE WHEN json_valid(t.payload_json) THEN """ + _PARENT + """ END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledOverride') END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.snoozedUntil') END,
        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.pinnedAt') END,
        (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
-        WHERE q.thread_id = t.thread_id AND q.status = 'pending' LIMIT 1),
+        WHERE q.thread_id = t.thread_id AND q.status = 'pending'{req_filter} LIMIT 1),
        COALESCE(
            (SELECT r.status FROM orchestration_v2_projection_runs r
             WHERE r.thread_id = t.thread_id AND r.status IN (""" + _OPEN_LITERAL + """)
             ORDER BY (r.status IN ('running','waiting')) DESC, r.ordinal DESC LIMIT 1),
            (SELECT r.status FROM orchestration_v2_projection_runs r
             WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1)),
-       CASE WHEN json_valid(t.payload_json) THEN (
-           json_extract(t.payload_json, '$.createdBy') = 'agent'
-           OR json_extract(t.payload_json, '$.creationSource') IN ('mcp', 'provider', 'server')
-           OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-           OR json_type(t.payload_json, '$.delegatedFrom') = 'object'
-           OR json_type(t.payload_json, '$.workflowRun') = 'object') ELSE 0 END
+       CASE WHEN json_valid(t.payload_json) THEN """ + _AGENT_CREATED + """ ELSE 0 END,
+       CASE WHEN json_valid(t.payload_json) THEN """ + _LINEAGE + """ END
 FROM orchestration_v2_projection_threads t
 LEFT JOIN projection_projects p ON t.project_id = p.project_id
 """
@@ -663,7 +767,7 @@ def _native_thread_id(value):
 
 def _inventory_record(row):
     (tid, title, project, instance, provider, updated, archived, model, parent,
-     settled, snoozed, pinned, pending, run_status, agent_created) = row
+     settled, snoozed, pinned, pending, run_status, agent_created, lineage) = row
     if pending:
         phase = "needs"
     elif run_status in OPEN:
@@ -677,7 +781,7 @@ def _inventory_record(row):
                   model=_label(model), at=_seconds(updated), phase=phase, archived=archived is not None,
                   settled=settled == "settled", pinned=bool(pinned), parent=clean_parent,
                   snoozed_until=_seconds(snoozed) or None)
-    if _is_subagent(tid, clean_parent, agent_created):
+    if _is_subagent(tid, clean_parent, agent_created, lineage):
         result["subagent"] = True
     elif agent_created and isinstance(tid, str) and tid.startswith(("mcp:", "thread:mcp:")):
         result["subagent"] = False
@@ -714,7 +818,10 @@ def inventory(db=None, *, cursor=None, limit=50, archived="active"):
     try:
         con.execute("PRAGMA query_only = 1")
         con.create_function("native_thread", 1, _native_thread_id, deterministic=True)
-        rows = con.execute(query, params).fetchall()
+        requests = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_runtime_requests)")}
+        needs = (" AND q.kind IS NOT 'auth_refresh'" if "kind" in requests else "") + (
+            " AND " + _BLOCKING.format(q="q") if "payload_json" in requests else "")
+        rows = con.execute(query.format(req_filter=needs), params).fetchall()
     finally:
         con.close()
     has_more = len(rows) > limit

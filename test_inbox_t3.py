@@ -54,7 +54,7 @@ def test_phases_lineage_generation_and_cache(database):
     assert parent['parent'] is None and parent['phase'] == 'idle'
     assert child == dict(thread='child', title='Title', project='Display Name', agent='codex', model='gpt',
                          parent='parent', at=now, phase_at=now, phase='working', revision='working:r', t3=True, settled=True,
-                         snoozed_until=now + 99)
+                         snoozed_until=now + 99, lineage='subagent', run_status='running')
     rows.clear()
     statements = []
     reader._con.set_trace_callback(statements.append)
