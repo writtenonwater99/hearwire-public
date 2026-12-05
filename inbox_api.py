@@ -167,7 +167,14 @@ def post(handler, path, obj):
                 return handler.reply(dict(ok=True, backend="t3"))
         inbox.annotate(pair, pinned=obj["pinned"], pinned_bridge=None)
         return handler.reply(dict(ok=True))
-    changes = dict(settled=True) if action == "settle" else {}
+    settled_flag = True
+    if action == "settle":
+        settled_flag = obj.get("settled", True)
+        if type(settled_flag) is not bool:
+            raise ValueError("expected settled boolean")
+        changes = dict(settled=settled_flag, settled_bridge=None)
+    else:
+        changes = {}
     if action == "snooze":
         until = obj.get("until")
         now = inbox.clock()
@@ -176,8 +183,9 @@ def post(handler, path, obj):
         changes["snoozed_until"] = until
         changes["snoozed_at"] = now   # only a question asked after this wakes the thread early
     applied = False
-    if allowed and (inbox.should_delegate(origin, action) or native):
-        fields = dict(thread=thread, t3=True, action=action, private=True)
+    cmd = ("settle" if settled_flag else "unsettle") if action == "settle" else action
+    if allowed and (inbox.should_delegate(origin, cmd) or native):
+        fields = dict(thread=thread, t3=True, action=cmd, private=True)
         if action == "snooze":
             fields["until"] = until
         answer = handler.hub.command(origin, "inbox_manage", fields)
@@ -186,14 +194,15 @@ def post(handler, path, obj):
         applied = (answer.get("data") or {}).get("applied") is True
     if applied:
         if native:
-            audit(handler, origin, thread, action)
+            audit(handler, origin, thread, cmd)
         bridge_until = inbox.clock() + inbox.PENDING_NATIVE_S
         changes.clear()
         if action == "settle":
-            changes.update(settled=None, settled_bridge=[revision, bridge_until])
+            bridge_val = revision if settled_flag else False
+            changes.update(settled=None, settled_bridge=[bridge_val, bridge_until])
         elif action == "snooze":
             changes.update(snoozed_until=None, snoozed_bridge=[until, bridge_until], snoozed_at=now)
-    if action == "settle" and target["phase"] in ("idle", "finished"):
+    if action == "settle" and settled_flag and target["phase"] in ("idle", "finished"):
         changes["seen"] = handler.device, revision
     if changes:
         inbox.annotate(pair, **changes)

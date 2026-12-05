@@ -602,9 +602,14 @@ class Inbox:
 
     @staticmethod
     def _bridged_settled(record, prefs, now):
+        bridge = prefs.get("settled_bridge")
+        if (isinstance(bridge, (list, tuple)) and len(bridge) == 2
+                and bridge[0] is False and timestamp(bridge[1]) and now < bridge[1]):
+            return False
+        if prefs.get("settled") is False:
+            return False
         if record["settled"] or prefs.get("settled") is True:
             return True
-        bridge = prefs.get("settled_bridge")
         return (isinstance(bridge, (list, tuple)) and len(bridge) == 2
                 and bridge[0] == record["revision"] and timestamp(bridge[1]) and now < bridge[1]
                 and record["phase"] not in ("working", "needs"))
