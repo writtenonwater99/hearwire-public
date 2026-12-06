@@ -1,5 +1,6 @@
 """A single input-transparent alpha surface for artwork on the keyed tray."""
 from functools import lru_cache
+from tkinter import TclError
 
 from .outer_glow import LayeredImage
 
@@ -18,6 +19,14 @@ def anchored(anchor, available, used, leading, trailing):
     if trailing in anchor:
         return available - used
     return (available - used) // 2
+
+
+def alive(widget):
+    """True while the Tk widget still exists. A destroyed or half-torn-down widget never raises."""
+    try:
+        return bool(widget.winfo_exists())
+    except Exception:
+        return False
 
 
 def centered(widget, image):
@@ -59,13 +68,21 @@ def watch_control_art(theme, control, resolve, native, *, position=None):
     blank = None
 
     def present(layered):
-        if layered:
-            control.configure(image=blank, compound="image")
-        else:
-            native()
+        # A rebuild can destroy the control between a queued flush and this call.
+        if not alive(control):
+            return
+        try:
+            if layered:
+                control.configure(image=blank, compound="image")
+            else:
+                native()
+        except TclError:
+            pass
 
     def refresh():
         nonlocal blank
+        if not alive(control):
+            return
         if not theme.glass_text_active():
             if blank is not None:
                 theme.glass_ink.clear(control, "art")
@@ -112,8 +129,11 @@ def watch_control_art(theme, control, resolve, native, *, position=None):
 def watch_canvas_art(theme, canvas, item, resolve):
     def refresh():
         def present(layered):
-            canvas.itemconfigure(item, state="hidden" if layered else "normal")
+            if alive(canvas):
+                canvas.itemconfigure(item, state="hidden" if layered else "normal")
 
+        if not alive(canvas):
+            return
         if theme.glass_text_active() and resolve() is not None:
             theme.glass_ink.set(canvas, item, resolve, lambda image: canvas_position(canvas, item, image), present)
         elif hasattr(theme, "_glass_ink"):
@@ -180,27 +200,38 @@ class GlassInk:
         if self.closed or not root.winfo_exists():
             self.close()
             return
+        # Drop entries whose widget is gone (a panel rebuild, a pin toggle) before any Tk call
+        # touches them. One dead widget used to raise TclError out of this loop, so the native
+        # text under every later entry stayed visible beside its layered copy: doubled text.
+        for key in [key for key in self.entries if not alive(key[0])]:
+            self.entries.pop(key, None)
+            self.shown.discard(key)
+            self.bound.discard(key[0])
         active = self.theme.glass_text_active() and root.winfo_viewable()
         parts = []
         if active:
             x, y, right, bottom = bounds = self.bounds(root)
             clips = {}
-            for key, (image, position, _present) in self.entries.items():
+            for key, (image, position, _present) in list(self.entries.items()):
                 widget = key[0]
-                if widget not in clips:
-                    clip = bounds if widget.winfo_viewable() else None
-                    parent = widget
-                    while clip and parent is not root:
-                        clip = intersection(clip, self.bounds(parent))
-                        parent = parent.master
-                    clips[widget] = clip
-                if not clips[widget]:
-                    continue
-                if callable(image):
-                    image = image()
-                    if image is None:
+                try:
+                    if widget not in clips:
+                        clip = bounds if widget.winfo_viewable() else None
+                        parent = widget
+                        while clip and parent is not root:
+                            clip = intersection(clip, self.bounds(parent))
+                            parent = parent.master
+                        clips[widget] = clip
+                    if not clips[widget]:
                         continue
-                sx, sy = position(image)
+                    if callable(image):
+                        image = image()
+                        if image is None:
+                            continue
+                    sx, sy = position(image)
+                except TclError:
+                    clips[widget] = None
+                    continue
                 rect = intersection(clips[widget], (sx, sy, sx + image.width, sy + image.height))
                 if rect:
                     parts.append((key, image, (sx - x, sy - y), tuple(
@@ -228,9 +259,21 @@ class GlassInk:
         else:
             self.layer.close()
             self.signature = self.bitmap = None
+        failed = set()
         for key in desired ^ self.shown:
             if key in self.entries:
-                self.entries[key][2](key in desired)
+                try:
+                    self.entries[key][2](key in desired)
+                except TclError:
+                    failed.add(key)
+        if failed:
+            # Never leave a layered copy over native ink that could not be hidden: drop the entry
+            # and repaint without it, so each label shows exactly one copy.
+            for key in failed:
+                self.entries.pop(key, None)
+            desired -= failed
+            self.signature = None
+            self.queue()
         self.shown = desired
 
     def close(self):

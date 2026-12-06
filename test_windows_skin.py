@@ -358,7 +358,7 @@ class _Theme:
         return ("TkDefaultFont", size, "bold") if strong else ("TkDefaultFont", size)
 
 
-def test_layout_switcher_sits_on_the_unpinned_panel_and_switches_layouts(tk_host):
+def test_layout_switcher_is_a_compact_icon_pill_in_the_header(tk_host):
     from types import SimpleNamespace
 
     from desktop.windows import panel
@@ -367,23 +367,54 @@ def test_layout_switcher_sits_on_the_unpinned_panel_and_switches_layouts(tk_host
     app = SimpleNamespace(panel_layout=lambda: "portrait", set_panel_layout=picked.append)
     tray = SimpleNamespace(controller=app, root=SimpleNamespace(theme=_Theme(tk_host)), pinned=False,
                            tooltip=lambda widget, text: tips.append(text), _select=queued.append)
-    body = tk.Frame(tk_host)
-    heading = tk.Frame(body)
-    heading.pack(fill="x")
-    row = panel.layout_switcher(tray, body, after=heading)
-    switcher = row.switcher
-    assert [label for _key, label in switcher.options] == ["Portrait", "Text only", "Pill strip"]
-    assert switcher.accessible_value == "Portrait" and switcher.canvas.accessible_name == "Layout"
-    assert body.pack_slaves() == [heading, row]
+    bar = tk.Frame(tk_host)
+    frame = panel.layout_switcher(tray, bar)
+    switcher = frame.switcher
+    assert [label for _key, label, _glyph in switcher.options] == ["Portrait", "Text only", "Pill strip"]
+    assert switcher.accessible_value == "Portrait" and frame.accessible_name == "Layout"
+    assert frame.focus_key == "panel-layout" and str(frame.cget("takefocus")) in ("1", "True")
+    # Icon-only: no canvas text anywhere, one image slice per option, each with its own tooltip.
+    assert len(switcher.canvases) == 3
+    assert all(canvas.find_withtag("all") and all(canvas.type(item) == "image" for item in canvas.find_all())
+               for canvas in switcher.canvases)
+    assert tips == ["Portrait", "Text only", "Pill strip"]
+    # Compact: far narrower than the old full-width text bar and only header height.
+    assert switcher.width <= 3 * 24 + 4 * 2 and switcher.height == 22
+    art = switcher.art()
+    assert art.size == (switcher.width, switcher.height) and art.mode == "RGBA"
     switcher.pick("portrait")
     assert queued == []                                            # Re-picking the current one does nothing.
     switcher.move(1)
-    switcher.move(1)
+    switcher.click("pill")
     for action in queued:
         action()
-    assert picked == ["text", "pill"] and tips
+    assert picked == ["text", "pill"]
     tray.pinned = True
-    assert panel.layout_switcher(tray, body, after=heading) is None   # A pinned panel keeps only its pin.
+    assert panel.layout_switcher(tray, bar) is None                # A pinned panel keeps only its pin.
+
+
+def test_layout_glyphs_are_distinct_supersampled_icons():
+    from desktop.windows.hero import layout_glyph
+
+    glyphs = {kind: layout_glyph(kind, 14, "#FFFFFF") for kind in ("portrait", "text", "pill")}
+    assert all(image.size == (14, 14) and image.mode == "RGBA" for image in glyphs.values())
+    alphas = {kind: image.getchannel("A").tobytes() for kind, image in glyphs.items()}
+    assert len(set(alphas.values())) == 3
+    # Anti-aliased edges, not hard 0/255 pixels.
+    assert any(0 < value < 255 for value in alphas["portrait"])
+
+
+def test_layout_switcher_sits_in_the_header_left_of_the_pin_not_between_wave_and_captions():
+    import inspect
+
+    from desktop.windows import panel
+
+    tools = inspect.getsource(panel.window_tools)
+    assert "layout_switcher(tray, bar)" in tools
+    assert tools.index("bar.layouts") < tools.index("bar.pin = pin_button")
+    assert "layout_switcher(" not in inspect.getsource(panel.output_controls)
+    assert "import IconSegmented" in inspect.getsource(panel.layout_switcher)
+    assert "import Segmented" not in inspect.getsource(panel.layout_switcher)
 
 
 def test_set_panel_layout_saves_the_flags_and_rebuilds_once():
@@ -576,7 +607,51 @@ def test_build11_hero_keeps_thread_title_and_puts_the_wave_beneath_it():
     # The wave is a full-width body row right after the hero row, not inside the text column.
     assert "WaveRibbon(body," in heading and "after=self.surface" in heading
     assert "WaveRibbon(text," not in heading
-    assert "after=playback.anchor" in inspect.getsource(panel.output_controls)
+    # Build 12: nothing sits between the wave and the captions; the inbox anchors on the hero itself.
+    assert "layout_switcher(" not in inspect.getsource(panel.output_controls)
+    assert "heading=playback.anchor" in inspect.getsource(panel.render)
     # A compact top bar so the portrait starts near the top.
     header = inspect.getsource(panel.render_header)
     assert "px(10)" not in header and "text_font(15" not in header
+
+
+def test_glass_ink_flush_survives_a_destroyed_widget_and_hides_every_live_native_copy(tk_host):
+    """Build 12: a widget torn down mid-rebuild used to raise TclError out of the flush, leaving the
+    native "Captions appear here" / "PINNED" ink visible under its layered copy (doubled text)."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from desktop.windows.glass_ink import GlassInk
+
+    tk_host.deiconify()
+    tk_host.geometry("200x120+0+0")
+    theme = SimpleNamespace(root=tk_host, glass_text_active=lambda: True, defer=None,
+                            backdrop=SimpleNamespace(hwnd=1))
+    ink = GlassInk(theme)
+    ink.layer = SimpleNamespace(paint=lambda *_args: True, close=lambda: None)
+    dead = tk.Canvas(tk_host, width=40, height=20)
+    live = tk.Canvas(tk_host, width=80, height=20)
+    dead.pack()
+    live.pack()
+    tk_host.update()
+    states = {}
+    art = Image.new("RGBA", (10, 10), (255, 255, 255, 255))
+
+    def present(name):
+        def show(layered):
+            widget = dead if name == "dead" else live
+            widget.configure(background="#000000")       # A Tk call: raises once the widget is gone.
+            states[name] = layered
+        return show
+
+    ink.set(dead, "a", art, lambda image: (dead.winfo_rootx(), dead.winfo_rooty()), present("dead"))
+    ink.set(live, "b", art, lambda image: (live.winfo_rootx(), live.winfo_rooty()), present("live"))
+    # Simulate the rebuild race: the widget is gone but its <Destroy> cleanup never ran.
+    dead.unbind("<Destroy>")
+    dead.destroy()
+    ink.pending = False
+    ink.flush()                                                 # Must not raise TclError.
+    assert states == {"live": True}                            # The live label shows exactly one copy.
+    assert all(key[0] is live for key in ink.entries) and ink.shown == {(live, "b")}
+    ink.close()

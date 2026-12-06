@@ -698,3 +698,266 @@ class Segmented:
             ink = p.get("seg_ink", skin.LIME_INK) if under else (p["fg"] if key == self.hovered else p["muted"])
             canvas.create_text(x1 + cell / 2, top + self.height / 2, text=label, font=self.font, fill=ink)
             self.hits.append((x1, x1 + cell + inner, key))
+
+
+SUPERSAMPLE = 4
+
+
+def layout_glyph(kind, size, ink):
+    """A crisp, supersampled layout icon: "portrait" (a circular face), "text" (caption lines) or
+    "pill" (a rounded capsule strip). `size` is the square side in device pixels."""
+    from PIL import Image, ImageDraw
+
+    s = SUPERSAMPLE
+    big = size * s
+    image = Image.new("RGBA", (big, big))
+    draw = ImageDraw.Draw(image)
+    stroke = max(s, round(big * .09))
+    if kind == "portrait":
+        pad = stroke / 2 + s
+        draw.ellipse((pad, pad, big - pad, big - pad), outline=ink, width=stroke)
+        head = big * .17
+        cx, cy = big / 2, big * .41
+        draw.ellipse((cx - head, cy - head, cx + head, cy + head), fill=ink)
+        mask = Image.new("L", (big, big))
+        ImageDraw.Draw(mask).ellipse((pad, pad, big - pad, big - pad), fill=255)
+        shoulders = Image.new("RGBA", (big, big))
+        ImageDraw.Draw(shoulders).ellipse((big * .22, big * .63, big * .78, big * 1.1), fill=ink)
+        image.paste(shoulders, (0, 0), Image.composite(shoulders.getchannel("A"), Image.new("L", (big, big)), mask))
+    elif kind == "text":
+        line = max(s, round(big * .11))
+        left = big * .14
+        for top, right in ((.24, .86), (.47, .86), (.70, .6)):
+            y = big * top
+            draw.rounded_rectangle((left, y, big * right, y + line), radius=line / 2, fill=ink)
+    else:  # "pill"
+        top, bottom = big * .3, big * .7
+        draw.rounded_rectangle((stroke / 2 + s, top, big - stroke / 2 - s, bottom), radius=(bottom - top) / 2,
+                               outline=ink, width=stroke)
+        dot = (bottom - top) * .22
+        cx, cy = big * .3, (top + bottom) / 2
+        draw.ellipse((cx - dot, cy - dot, cx + dot, cy + dot), fill=ink)
+    return image.resize((size, size), Image.Resampling.LANCZOS)
+
+
+class IconSegmented:
+    """A compact icon-only segmented pill for the header (Mac Build 46 layout switcher).
+
+    No words: each option is a supersampled PIL glyph on a soft rounded track, the chosen one on a
+    lavender thumb that glides (`skin.SEGMENT_SLIDE`). Each option is its own tiny canvas (a slice of
+    one rendered pill), so each keeps its own hover tooltip. `frame` takes focus; Left/Right/Home/End
+    move the choice and a click picks. On clear glass each slice is layered as alpha art.
+
+    `options` are (key, label, glyph kind); `variable` holds the chosen key."""
+
+    def __init__(self, parent, palette, options, variable, *, cell=24, height=22, glyph=14, on_pick=None,
+                 name="", motion=None, theme=None, tooltip=None):
+        from tkinter import Frame
+
+        self.palette, self.options, self.variable = palette, list(options), variable
+        self.cell, self.height, self.glyph = cell, height, glyph
+        self.on_pick, self.theme = on_pick, theme
+        self.motion = motion or (lambda: False)
+        self.frame = Frame(parent, background=palette["bg"], takefocus=True, highlightthickness=0, bd=0,
+                           cursor="hand2")
+        self.frame.accessible_name = name
+        self.focused = False
+        self.hovered = None
+        self.images = {}
+        self.canvases, self.items, self.photos, self.glass = [], [], [None] * len(self.options), []
+        width = self.width
+        bounds = [0] + [self.inner + (index + 1) * (self.cell + self.inner) - self.inner // 2
+                        for index in range(len(self.options) - 1)] + [width]
+        self.slices = [(bounds[i], bounds[i + 1]) for i in range(len(self.options))]
+        for index, (key, label, _kind) in enumerate(self.options):
+            x1, x2 = self.slices[index]
+            canvas = Canvas(self.frame, highlightthickness=0, borderwidth=0, background=palette["bg"],
+                            width=x2 - x1, height=height, takefocus=False, cursor="hand2")
+            canvas.pack(side="left")
+            canvas.accessible_name = label
+            canvas.bind("<Enter>", lambda _e, key=key: self.set_hovered(key), add="+")
+            canvas.bind("<Leave>", lambda _e, key=key: self.hovered == key and self.set_hovered(None), add="+")
+            canvas.bind("<ButtonRelease-1>", lambda _e, key=key: self.click(key), add="+")
+            self.canvases.append(canvas)
+            self.items.append(canvas.create_image(0, 0, anchor="nw"))
+            if tooltip is not None:
+                tooltip(canvas, label)
+        keys = [key for key, *_ in self.options]
+        current = variable.get()
+        self.thumb = float(keys.index(current)) if current in keys else None
+        self.slide_from, self.slide_since, self.slide_job = self.thumb, 0., None
+        self.trace = variable.trace_add("write", lambda *_: self.chosen_changed())
+        frame = self.frame
+        frame.bind("<FocusIn>", lambda _e: self.set_focus(True), add="+")
+        frame.bind("<FocusOut>", lambda _e: self.set_focus(False), add="+")
+        for key, step in (("Left", -1), ("Right", 1), ("Up", -1), ("Down", 1)):
+            frame.bind(f"<KeyPress-{key}>", lambda _e, step=step: self.move(step), add="+")
+        frame.bind("<KeyPress-Home>", lambda _e: self.pick(self.options[0][0]), add="+")
+        frame.bind("<KeyPress-End>", lambda _e: self.pick(self.options[-1][0]), add="+")
+        frame.bind("<Destroy>", self.destroyed, add="+")
+        if theme is not None and hasattr(theme, "glass_text_active"):
+            from .glass_ink import watch_canvas_art
+
+            self.glass = [watch_canvas_art(theme, canvas, item, lambda index=index: self.slice_art(index))
+                          for index, (canvas, item) in enumerate(zip(self.canvases, self.items))]
+        self.draw()
+
+    inner = 2
+
+    @property
+    def width(self):
+        return self.inner * 2 + len(self.options) * self.cell + (len(self.options) - 1) * self.inner
+
+    @property
+    def accessible_value(self):
+        return {key: label for key, label, _kind in self.options}.get(self.variable.get(), "None")
+
+    def destroyed(self, event):
+        if event.widget is not self.frame:
+            return
+        try:
+            self.variable.trace_remove("write", self.trace)
+        except Exception:
+            pass
+        self.stop_slide()
+
+    def stop_slide(self):
+        if self.slide_job is not None:
+            try:
+                self.frame.after_cancel(self.slide_job)
+            except Exception:
+                pass
+            self.slide_job = None
+
+    def target(self):
+        keys = [key for key, *_ in self.options]
+        chosen = self.variable.get()
+        return float(keys.index(chosen)) if chosen in keys else None
+
+    def chosen_changed(self):
+        goal = self.target()
+        if goal is None or self.thumb is None or not self.motion():
+            self.stop_slide()
+            self.thumb = goal
+            self.draw()
+            return
+        self.slide_from, self.slide_since = self.thumb, time.monotonic()
+        self.stop_slide()
+        self.slide()
+
+    def slide(self):
+        self.slide_job = None
+        if not self.frame.winfo_exists():
+            return
+        goal = self.target()
+        self.thumb = None if goal is None else skin.eased(self.slide_from, goal, time.monotonic() - self.slide_since,
+                                                          skin.SEGMENT_SLIDE)
+        self.draw()
+        if goal is not None and abs(self.thumb - goal) > .002:
+            self.slide_job = self.frame.after(FRAME_MS, self.slide)
+        else:
+            self.thumb = goal
+
+    def set_focus(self, focused):
+        self.focused = focused
+        self.draw()
+
+    def set_hovered(self, key):
+        if key != self.hovered:
+            self.hovered = key
+            self.draw()
+
+    def pick(self, key):
+        if key != self.variable.get():
+            self.variable.set(key)
+        if self.on_pick is not None:
+            self.on_pick(key)
+        return "break"
+
+    def move(self, step):
+        keys = [key for key, *_ in self.options]
+        current = self.variable.get()
+        index = keys.index(current) if current in keys else (-1 if step > 0 else len(keys))
+        return self.pick(keys[max(0, min(len(keys) - 1, index + step))])
+
+    def click(self, key):
+        try:
+            self.frame.focus_set()
+        except Exception:
+            pass
+        return self.pick(key)
+
+    def art(self):
+        """The whole pill as one RGBA image (track, hover, thumb, glyphs), supersampled."""
+        from PIL import Image, ImageDraw
+
+        p = self.palette
+        chosen = self.variable.get()
+        thumb = self.thumb if self.thumb is not None else self.target()
+        key = (round(thumb, 3) if thumb is not None else None, self.hovered, self.focused, chosen,
+               tuple(sorted((k, v) for k, v in p.items() if isinstance(v, str))))
+        if key in self.images:
+            return self.images[key]
+        s = SUPERSAMPLE
+        width, height = self.width, self.height
+        big = Image.new("RGBA", (width * s, height * s))
+        draw = ImageDraw.Draw(big)
+        track = p.get("track") or skin.mix("#000000", p.get("card", p["bg"]), .3)
+        line = p.get("focus", skin.LIME) if self.focused else p.get("track_line", p.get("card_line", track))
+        weight = (2 if self.focused else 1) * s
+        draw.rounded_rectangle((0, 0, width * s - 1, height * s - 1), radius=height * s / 2, fill=track,
+                               outline=line, width=weight)
+        inner, cell = self.inner, self.cell
+        radius = (height - 2 * inner) * s / 2
+
+        def cell_box(position):
+            x1 = inner + position * (cell + inner)
+            return (x1 * s, inner * s, (x1 + cell) * s - 1, (height - inner) * s - 1)
+
+        keys = [k for k, *_ in self.options]
+        if self.hovered is not None and self.hovered != chosen and self.hovered in keys:
+            hover = skin.mix(p["fg"], track, .1) if p.get("skin") else p.get("hover", skin.mix(p["fg"], track, .1))
+            draw.rounded_rectangle(cell_box(keys.index(self.hovered)), radius=radius, fill=hover)
+        if thumb is not None:
+            draw.rounded_rectangle(cell_box(thumb), radius=radius, fill=p.get("seg_fill", skin.LAVENDER))
+        image = big.resize((width, height), Image.Resampling.LANCZOS)
+        size = min(self.glyph, height - 2 * inner - 2)
+        for index, (option, _label, kind) in enumerate(self.options):
+            under = thumb is not None and abs(thumb - index) < .5
+            ink = p.get("seg_ink", skin.LIME_INK) if under else (p["fg"] if option == self.hovered else p["muted"])
+            x1 = inner + index * (cell + inner)
+            image.alpha_composite(layout_glyph(kind, size, ink),
+                                  (round(x1 + (cell - size) / 2), round((height - size) / 2)))
+        if len(self.images) >= 24:
+            self.images.clear()
+        self.images[key] = image
+        return image
+
+    def slice_art(self, index):
+        """One option's slice of the pill; the same image object until the art changes."""
+        whole = self.art()
+        if getattr(self, "_cut", (None,))[0] is not whole:
+            self._cut = whole, [whole.crop((x1, 0, x2, self.height)) for x1, x2 in self.slices]
+        return self._cut[1][index]
+
+    def draw(self):
+        from PIL import Image, ImageTk
+
+        if not self.frame.winfo_exists():
+            return
+        p = self.palette
+        self.frame.configure(background=p["bg"])
+        whole = self.art()
+        ground = Image.new("RGBA", whole.size, p["bg"])
+        ground.alpha_composite(whole)
+        for index, (canvas, item) in enumerate(zip(self.canvases, self.items)):
+            x1, x2 = self.slices[index]
+            canvas.configure(background=p["bg"])
+            photo = ImageTk.PhotoImage(ground.crop((x1, 0, x2, self.height)), master=canvas)
+            canvas.itemconfigure(item, image=photo)
+            self.photos[index] = photo
+        for refresh in self.glass:
+            try:
+                refresh()
+            except Exception:
+                pass

@@ -5,7 +5,7 @@ from functools import cache, lru_cache
 from io import BytesIO
 
 from .outer_glow import _API, _LayerBitmap
-from .glass_ink import anchored, canvas_position, centered, watch_control_art
+from .glass_ink import alive, anchored, canvas_position, centered, watch_control_art
 from .tray import _bind
 
 
@@ -188,6 +188,8 @@ def watch_caption(theme, widget):
                                 position=position)
 
     def configure(*args, **options):
+        if not alive(widget):
+            return None  # Torn down mid-rebuild: nothing left to paint.
         result = original(*args, **options)
         if "text" in options:
             refresh()
@@ -218,6 +220,8 @@ def watch_label(theme, widget):
 
     def refresh():
         nonlocal cached, photo, blank, layout
+        if not alive(widget):
+            return
         current = widget.cget("image")
         active = photo is not None and tuple(map(str, widget.tk.splitlist(current))) in ((str(photo),), (str(blank),))
         if current and not active:
@@ -283,10 +287,13 @@ def watch_label(theme, widget):
         return widget.winfo_rootx() + x, widget.winfo_rooty() + y
 
     def show(overlay):
-        if photo is not None and widget.winfo_exists():
+        if photo is not None and alive(widget):
             original(image=blank if overlay else photo)
 
     def configure(*args, **options):
+        # A queued flush or hover can reach a label after a rebuild destroyed it (TclError).
+        if not alive(widget):
+            return None
         result = original(*args, **options)
         if options.keys() & {"text", "foreground", "background", "font", "style", "wraplength"}:
             refresh()
@@ -303,6 +310,8 @@ def watch_canvas_text(theme, canvas, items):
     def refresh():
         from tkinter import PhotoImage
 
+        if not alive(canvas):
+            return
         for item in items:
             image = raised.get(item)
             if not theme.glass_text_active():
@@ -326,7 +335,7 @@ def watch_canvas_text(theme, canvas, items):
                 raised[item] = overlay, photo
                 theme.glass_ink.set(
                     canvas, item, result, lambda image, item=item: canvas_position(canvas, item, image),
-                    lambda visible, overlay=overlay: canvas.itemconfigure(
+                    lambda visible, overlay=overlay: alive(canvas) and canvas.itemconfigure(
                         overlay, state="hidden" if visible else "normal"),
                 )
             else:

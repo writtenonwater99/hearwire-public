@@ -143,35 +143,37 @@ def hero_face(heading, *, compact):
                      voice=voice, margin=theme.px(1))
 
 
-def layout_switcher(tray, body, *, after):
-    """Portrait / Text only / Pill strip, right on the unpinned panel (as the Mac panel has).
+LAYOUT_GLYPHS = {"portrait": "portrait", "text": "text", "pill": "pill"}
 
-    A pick saves the layout and rebuilds the panel once, after the click finishes."""
-    from tkinter import StringVar, ttk
-    from .hero import Segmented
+
+def layout_switcher(tray, parent):
+    """Portrait / Text only / Pill strip as a compact icon-only pill in the header bar, just left of
+    the Pin (Mac Build 46). No words: a circular face, caption lines and a capsule, each with its
+    own hover tooltip. Unpinned only; a pinned panel keeps just its pin. The hero, wave and
+    captions below run on uninterrupted. A pick saves the layout and rebuilds the panel once,
+    after the click finishes."""
+    from tkinter import StringVar
+    from .hero import IconSegmented
     from .skin import LAYOUT_ORDER, LAYOUTS
 
-    app, theme = tray.controller, tray.root.theme
+    app, theme = getattr(tray, "controller", None), tray.root.theme
     if getattr(tray, "pinned", False) or not hasattr(app, "set_panel_layout"):
         return None
     px = theme.px
-    row = ttk.Frame(body)
-    row.pack(fill="x", after=after, pady=(px(10), 0))
     current = app.panel_layout() if hasattr(app, "panel_layout") else "portrait"
-    choice = StringVar(master=row, value=current)
+    choice = StringVar(master=parent, value=current)
 
     def pick(key):
         if key != current:
             tray._select(lambda: app.set_panel_layout(key))
 
-    switcher = Segmented(row, theme.hero_colors, [(key, LAYOUTS[key]) for key in LAYOUT_ORDER], choice,
-                         font=theme.text_font(11, strong=True), height=px(26), on_pick=pick, name="Layout",
-                         motion=hero_motion(theme))
-    switcher.canvas.pack(fill="x")
-    switcher.canvas.focus_key = "panel-layout"
-    tray.tooltip(switcher.canvas, "Layout: Portrait, Text only or Pill strip")
-    row.switcher = switcher
-    return row
+    switcher = IconSegmented(parent, theme.hero_colors,
+                             [(key, LAYOUTS[key], LAYOUT_GLYPHS[key]) for key in LAYOUT_ORDER], choice,
+                             cell=px(24), height=px(22), glyph=px(14), on_pick=pick, name="Layout",
+                             motion=hero_motion(theme), theme=theme, tooltip=tray.tooltip)
+    switcher.frame.focus_key = "panel-layout"
+    switcher.frame.switcher = switcher
+    return switcher.frame
 
 
 def inbox_preview(tray, body, model):
@@ -870,7 +872,7 @@ def output_controls(tray, body, model, *, compact=False):
     app, theme = tray.controller, tray.root.theme
     px = theme.px
     playback = PlaybackHeading(tray, body, model, compact=compact)
-    playback.layout_row = None if compact else layout_switcher(tray, body, after=playback.anchor)
+    playback.layout_row = None  # The layout switcher lives in the header bar now (Build 12).
     if not compact:
         speaker_note = ttk.Label(body, style="NoteMeta.TLabel", wraplength=px(350))
         mute_note = ttk.Label(body, style="NoteMeta.TLabel", wraplength=px(350))
@@ -1516,8 +1518,11 @@ def window_tools(tray, content, slot, *, compact, can_resize=True):
     from .pages import inside
 
     bar = ttk.Frame(slot)
+    # Build 12: the compact icon-only layout switcher sits just left of the Pin, unpinned only.
+    bar.layouts = None if compact else layout_switcher(tray, bar)
     bar.pin = pin_button(tray, bar)
-    controls = [bar.pin]
+    controls = [bar.layouts] if bar.layouts is not None else []
+    controls.append(bar.pin)
     # A pinned panel passes clicks through to the apps beneath it; only the pin still takes one,
     # so it is the only control shown, anchored cleanly on the far right.
     if not tray.pinned:
@@ -1527,8 +1532,15 @@ def window_tools(tray, content, slot, *, compact, can_resize=True):
     gap = tray.root.theme.px(2 if compact else 4)
     for index, control in enumerate(controls):
         control.pack(side="left", padx=(gap if index else 0, 0))
-    slot.configure(width=sum(btn.winfo_reqwidth() for btn in controls) + (len(controls) - 1) * gap,
-                   height=max(btn.winfo_reqheight() for btn in controls))
+    def req(btn, axis):
+        # The switcher is a frame of canvases; its request settles only after idle, so use its own size.
+        switcher = getattr(btn, "switcher", None)
+        if switcher is not None:
+            return switcher.width if axis == "w" else switcher.height
+        return btn.winfo_reqwidth() if axis == "w" else btn.winfo_reqheight()
+
+    slot.configure(width=sum(req(btn, "w") for btn in controls) + (len(controls) - 1) * gap,
+                   height=max(req(btn, "h") for btn in controls))
     hovered = bool(tray.pin_layer.inside)
     grip = getattr(content, "compact_grip", None)
 
@@ -1900,7 +1912,7 @@ def render(tray, content, model):
                                          lambda: playback.permit_meter() and
                                          playback.model.get("output_pending") != ("mute", True),
                                          playing=playback.caption_playing,
-                                         heading=getattr(playback, "layout_row", None) or playback.anchor)
+                                         heading=playback.anchor)
             layout()
             if content.speaker_popup is not None and content.speaker_popup.winfo_manager():
                 content.speaker_popup.lift()

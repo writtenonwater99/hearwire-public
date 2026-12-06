@@ -208,6 +208,7 @@ def test_unpinned_panel_keeps_switcher_and_pinned_panel_drops_it():
 
     source = inspect.getsource(panel.layout_switcher)
     assert 'getattr(tray, "pinned", False)' in source and "motion=hero_motion(theme)" in source
+    assert "IconSegmented(" in source and "tooltip=tray.tooltip" in source
     heading = inspect.getsource(panel.PlaybackHeading.__init__)
     assert "pack_propagate(False)" in heading and "CONTROL_ROW" in heading and "WAVE_ROW" in heading
 
