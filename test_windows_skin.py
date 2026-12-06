@@ -1,4 +1,5 @@
-"""The "Make it yours" panel: three glass themes, three layouts, word captions and the Sound mix EQ.
+"""The "Make it yours" panel: three glass themes, three layouts, the clean portrait, the smooth wave
+ribbon, soft caption highlight, the on-panel layout switcher and the Sound mix EQ.
 
 Tk-free logic runs everywhere; the canvas pieces run under any Tk display (xvfb on Linux)."""
 import os
@@ -35,7 +36,7 @@ def test_three_themes_carry_the_site_tokens_and_defaults():
         "#211B29", "#5E556A", "#73459C", "#1D8A46", "#B9500F")
     assert (clear.label, clear.mode, clear.opacity, clear.surface) == ("Clear glass", "dark", 12, "#14101C")
     assert (skin.LIME, skin.LIME_INK, skin.LAVENDER) == ("#EEFF75", "#211B29", "#D9BCFA")
-    assert skin.VOICE_RINGS == {"Bella": "#D9BCFA", "Diana": "#FFB3C8"}
+    assert not hasattr(skin, "VOICE_RINGS")             # No ring around the face any more.
 
 
 @pytest.mark.parametrize("key", skin.SKIN_ORDER)
@@ -46,7 +47,7 @@ def test_flat_theme_inks_read_at_four_and_a_half_to_one(key):
     # The site's emerald is a status tone beside its text label; light's #1D8A46 measures 4.1:1.
     assert _contrast(s.active, s.surface) >= 4
     assert _contrast(skin.LIME_INK, skin.LIME) >= 4.5
-    # The lime word chip and lavender segment keep their plum ink readable on every theme.
+    # The lavender segment keeps its plum ink readable on every theme.
     assert _contrast(skin.LIME_INK, skin.LAVENDER) >= 4.5
 
 
@@ -145,36 +146,41 @@ def test_three_layouts_map_onto_the_panel_flags_and_older_settings():
 
 # ------------------------------------------------------------------ captions
 
-def test_word_runs_split_spoken_current_and_ahead():
-    words = "All the tests pass now".split()
-    assert skin.caption_runs(words, 0) == [("now", "All"), ("ahead", "the tests pass now")]
-    assert skin.caption_runs(words, 2) == [("spoken", "All the"), ("now", "tests"), ("ahead", "pass now")]
-    assert skin.caption_runs(words, 5) == [("spoken", "All the tests pass now")]
-    assert skin.caption_runs(words, -3) == [("ahead", "All the tests pass now")]
-    assert skin.caption_runs([], 0) == []
+def test_captions_keep_the_soft_whole_line_highlight_and_span_the_panel():
+    """No per-word lime chip: the live caption line is lit as a whole by one soft highlight."""
+    import inspect
 
+    from desktop.windows import captions, hero
 
-def test_word_cursor_steps_every_280_ms_and_shows_the_whole_line_without_motion():
-    assert skin.WORD_SECONDS == .28
-    assert [skin.word_cursor(t, 4) for t in (0, .27, .28, .84, 9)] == [0, 0, 1, 3, 4]
-    assert skin.word_cursor(0, 4, motion=False) == 4
-    assert skin.word_cursor(-1, 4) == 0 and skin.word_cursor(1, 0) == 0
+    assert not hasattr(hero, "draw_caption_runs") and not hasattr(hero, "WordCaption")
+    assert not hasattr(skin, "caption_runs") and not hasattr(skin, "word_cursor")
+    source = inspect.getsource(captions.Captions)
+    assert "_diffused_highlight_rgba(canvas_w" in source           # One plate across the canvas width.
+    assert "word_row" not in source and "lime" not in source
+    assert captions.CAPTION_INSET_DIP <= 8                          # Text starts at the left edge.
+    assert 'fill="x"' in inspect.getsource(captions.Captions.__init__)
 
 
 # ------------------------------------------------------------------ motion + sound mix
 
-def test_ring_pulse_and_wave_follow_the_site_keyframes():
-    assert skin.ring_pulse(0) == (1, .7)
-    scale, opacity = skin.ring_pulse(skin.RING_PERIOD * .999)
-    assert scale == pytest.approx(1.22, abs=.001) and opacity == pytest.approx(0, abs=.001)
-    assert skin.ring_pulse(.4, motion=False) == (1, .55)
-    assert skin.wave_heights(0, 6, speaking=False) == [skin.IDLE_BAR] * 6
-    assert skin.wave_heights(0, 6, speaking=True, motion=False) == [skin.STILL_BAR] * 6
-    moving = [skin.wave_heights(t / 10, 12, speaking=True) for t in range(20)]
-    assert all(.2 <= value <= 1 for frame in moving for value in frame)
-    assert len({tuple(frame) for frame in moving}) > 10                 # It actually moves.
-    quiet = skin.wave_heights(.3, 12, speaking=True, level=0)
-    assert max(quiet) < max(skin.wave_heights(.3, 12, speaking=True, level=1))
+def test_wave_ribbon_is_smooth_tapered_and_still_without_motion():
+    assert not hasattr(skin, "ring_pulse") and not hasattr(skin, "wave_heights")
+    n = skin.RIBBON_SAMPLES
+    assert skin.ribbon_envelope(0) == 0 and skin.ribbon_envelope(1) == pytest.approx(0, abs=1e-9)
+    assert skin.ribbon_envelope(.5) == pytest.approx(1)
+    assert skin.ribbon_amplitude(speaking=False) == skin.RIBBON_IDLE
+    assert skin.ribbon_amplitude(speaking=True, motion=False) == skin.RIBBON_STILL
+    assert skin.ribbon_amplitude(speaking=True, level=0) < skin.ribbon_amplitude(speaking=True, level=1)
+    frames = [skin.wave_ribbon(t / 10, n, amplitude=1) for t in range(20)]
+    for frame in frames:
+        assert len(frame) == n and all(-1 <= v <= 1 for v in frame)
+        assert abs(frame[0]) < .01 and abs(frame[-1]) < .01          # Soft taper: no hard ends.
+        # Smooth: neighbouring samples never jump (no blocky bars or noise).
+        assert max(abs(b - a) for a, b in zip(frame, frame[1:])) < .25
+    assert len({tuple(frame) for frame in frames}) > 15              # It flows over time.
+    assert skin.wave_ribbon(0, n, amplitude=.5) == skin.wave_ribbon(0, n, amplitude=.5)
+    eased = skin.ribbon_ease(0, 1, 1 / 25)
+    assert 0 < eased < .5 and skin.ribbon_ease(0, 1, 10) == pytest.approx(1)
 
 
 def test_sound_mix_targets_follow_background_level_and_muffle():
@@ -249,79 +255,148 @@ def _fills(canvas):
             if canvas.type(item) in ("polygon", "rectangle", "line", "text")}
 
 
-def test_caption_runs_draw_the_lime_word_chip(tk_host):
-    from desktop.windows.hero import draw_caption_runs
-
-    canvas = tk.Canvas(tk_host, width=300, height=40)
-    runs = skin.caption_runs("All the tests pass".split(), 1)
-    items, end = draw_caption_runs(canvas, 4, 4, runs, font=("TkDefaultFont", 10), palette=_palette())
-    texts = [(canvas.itemcget(item, "text"), canvas.itemcget(item, "fill").upper())
-             for item in items if canvas.type(item) == "text"]
-    assert texts == [("All", "#FBF7FF"), ("the", "#211B29"), ("tests pass", "#C9BED2")]
-    chip = next(item for item in items if canvas.type(item) == "polygon")
-    assert canvas.itemcget(chip, "fill").upper() == "#EEFF75"
-    word = next(item for item in items if canvas.type(item) == "text" and canvas.itemcget(item, "text") == "the")
-    cx1, _, cx2, _ = canvas.bbox(chip)
-    wx1, _, wx2, _ = canvas.bbox(word)
-    assert cx1 <= wx1 and cx2 >= wx2 and end > 4
-
-
-def test_word_caption_lights_words_one_by_one_and_all_at_once_without_motion(tk_host):
-    from desktop.windows.hero import WordCaption
-
-    moving = WordCaption(tk_host, _palette(), width=260, font=("TkDefaultFont", 10), motion=lambda: True)
-    moving.say("The new hero section is done")
-    moving.started -= 0
-    moving.line_started -= .6          # Two words in.
-    moving.frame(0, True)
-    assert moving.cursor == 2 and "#EEFF75" in _fills(moving.canvas)
-    still = WordCaption(tk_host, _palette(), width=260, font=("TkDefaultFont", 10), motion=lambda: False)
-    still.say("The new hero section is done")
-    still.frame(0, False)
-    assert still.cursor == 6 and "#EEFF75" not in _fills(still.canvas)
-    assert not still.wants_motion()
-
-
-@pytest.mark.parametrize("voice,ring", [("Bella", "#D9BCFA"), ("Diana", "#FFB3C8")])
-def test_voice_face_rings_the_portrait_and_tucks_the_lime_name_badge(tk_host, voice, ring):
+@pytest.mark.parametrize("voice", ["Bella", "Diana"])
+def test_voice_face_is_a_clean_circle_without_ring_or_badge(tk_host, voice):
     from desktop.windows.hero import VoiceFace
 
-    palette = _palette()
-    face = VoiceFace(tk_host, palette, size=86, voice=voice, motion=lambda: True)
+    face = VoiceFace(tk_host, _palette(), size=86, voice=voice, motion=lambda: True)
     portrait = tk.Label(tk_host, text="face")
     face.host(portrait)
     face.host(portrait)                       # Idempotent: a rebuild never doubles the window item.
     assert len(face.canvas.find_withtag("face")) == 1
-    idle = face.canvas.find_withtag("ring")
-    assert len(idle) == 1 and face.canvas.itemcget(idle[0], "outline").upper() == skin.mix(ring, palette["bg"], .55)
-    badge = [face.canvas.itemcget(item, "fill").upper() for item in face.canvas.find_withtag("badge")]
-    assert "#EEFF75" in badge and "#211B29" in badge
-    texts = [face.canvas.itemcget(item, "text") for item in face.canvas.find_withtag("badge")
-             if face.canvas.type(item) == "text"]
-    assert texts == [voice]
     face.set_speaking(True)
-    face.frame(.5, True)
-    pulsing = face.canvas.find_withtag("ring")
-    assert len(pulsing) == 2                                         # Steady inner + breathing outer.
-    outer = max(pulsing, key=lambda item: face.canvas.bbox(item)[2] - face.canvas.bbox(item)[0])
-    x1, _, x2, _ = face.canvas.coords(outer)
-    assert x2 - x1 > 86 + 8                                          # The pulse grows past the face.
+    face.set_voice("Diana")
+    assert face.canvas.find_withtag("ring") == () and face.canvas.find_withtag("badge") == ()
+    assert [face.canvas.type(item) for item in face.canvas.find_all()] == ["window"]
+    assert face.width == 86 + 2 * face.margin and face.margin <= 4
 
 
-def test_wave_bars_rest_low_and_move_only_while_speaking(tk_host):
-    from desktop.windows.hero import WaveBars
+def _contrast_palette():
+    colours = {"bg": "#000000", "fg": "#FFFFFF", "muted": "#FFFFFF", "card": "#000000",
+               "accent": "#00FFFF", "on_accent": "#000000"}
+    return skin.hero_palette(None, "contrast", colours)
 
-    for key, ink in (("dark", "#D9BCFA"), ("light", "#73459C")):
-        wave = WaveBars(tk_host, _palette(key), bars=12, height=26, motion=lambda: True)
-        assert wave.heights == [skin.IDLE_BAR] * 12 and _fills(wave.canvas) == {ink}
-        wave.set_speaking(True)
-        frames = set()
-        for t in range(8):
-            wave.frame(t / 7, True)
-            frames.add(tuple(wave.heights))
-        assert len(frames) > 4
-        wave.frame(0, False)
-        assert wave.heights == [skin.STILL_BAR] * 12                 # Reduce Motion: a still mid bar.
+
+@pytest.mark.parametrize("key,ink", [("dark", "#D9BCFA"), ("light", "#73459C"), ("clear", "#D9BCFA"),
+                                     ("contrast", "#FFFFFF")])
+def test_wave_ribbon_draws_smooth_strands_in_the_theme_colour(tk_host, key, ink):
+    from desktop.windows.hero import WaveRibbon
+
+    palette = _contrast_palette() if key == "contrast" else _palette(key)
+    wave = WaveRibbon(tk_host, palette, width=124, height=26, motion=lambda: True)
+    lines = wave.canvas.find_withtag("wave")
+    assert [wave.canvas.type(item) for item in lines] == ["line", "line"]
+    assert all(wave.canvas.itemcget(item, "smooth") in ("1", "true", "bezier") for item in lines)
+    assert wave.canvas.itemcget(lines[-1], "fill").upper() == ink           # Front strand: the theme's wave.
+    assert not [item for item in wave.canvas.find_all() if wave.canvas.type(item) in ("rectangle", "polygon")]
+    assert wave.amplitude == skin.RIBBON_IDLE
+    wave.set_speaking(True)
+    shapes = set()
+    for t in range(8):
+        wave.last = None if t == 0 else wave.last - .04
+        wave.frame(t / 7, True)
+        shapes.add(tuple(wave.points))
+    assert len(shapes) > 4 and wave.amplitude > skin.RIBBON_IDLE
+    wave.frame(0, False)                                                    # Reduce Motion: one still curve.
+    assert wave.amplitude == skin.RIBBON_STILL
+    assert wave.points == skin.wave_ribbon(0, wave.samples, amplitude=skin.RIBBON_STILL)
+
+
+def test_header_has_no_online_dot_or_agent_pill():
+    import inspect
+
+    from desktop.windows import panel
+
+    source = inspect.getsource(panel.render_header)
+    assert "●" not in source and "Pill" not in source and "agent_pill" not in source
+    assert not hasattr(panel, "agent_name")
+
+
+def test_mute_and_skip_stay_icon_only_with_tooltips():
+    import inspect
+
+    from desktop.windows import panel
+
+    source = inspect.getsource(panel.output_controls)
+    assert "text_image(theme, name" not in source                  # No "Mute"/"Skip" words drawn.
+    assert source.count("tray.tooltip(control, name)") == 2         # Both paths keep the tooltip.
+
+
+class _Theme:
+    def __init__(self, root):
+        self.root, self.hero_colors = root, skin.hero_palette("dark", "dark", _palette())
+
+    @staticmethod
+    def px(value):
+        return value
+
+    @staticmethod
+    def text_font(size, strong=False):
+        return ("TkDefaultFont", size, "bold") if strong else ("TkDefaultFont", size)
+
+
+def test_layout_switcher_sits_on_the_unpinned_panel_and_switches_layouts(tk_host):
+    from types import SimpleNamespace
+
+    from desktop.windows import panel
+
+    picked, queued, tips = [], [], []
+    app = SimpleNamespace(panel_layout=lambda: "portrait", set_panel_layout=picked.append)
+    tray = SimpleNamespace(controller=app, root=SimpleNamespace(theme=_Theme(tk_host)), pinned=False,
+                           tooltip=lambda widget, text: tips.append(text), _select=queued.append)
+    body = tk.Frame(tk_host)
+    heading = tk.Frame(body)
+    heading.pack(fill="x")
+    row = panel.layout_switcher(tray, body, after=heading)
+    switcher = row.switcher
+    assert [label for _key, label in switcher.options] == ["Portrait", "Text only", "Pill strip"]
+    assert switcher.accessible_value == "Portrait" and switcher.canvas.accessible_name == "Layout"
+    assert body.pack_slaves() == [heading, row]
+    switcher.pick("portrait")
+    assert queued == []                                            # Re-picking the current one does nothing.
+    switcher.move(1)
+    switcher.move(1)
+    for action in queued:
+        action()
+    assert picked == ["text", "pill"] and tips
+    tray.pinned = True
+    assert panel.layout_switcher(tray, body, after=heading) is None   # A pinned panel keeps only its pin.
+
+
+def test_set_panel_layout_saves_the_flags_and_rebuilds_once():
+    from types import SimpleNamespace
+
+    from desktop.windows.app import App
+
+    events = []
+
+    class Tray:
+        compact, popup, rendered = False, object(), "home"
+
+        def set_compact(self, compact):
+            events.append(("compact", compact))
+            self.compact = compact
+
+        def refresh_top(self):
+            events.append(("refresh",))
+
+        def fit_panel(self):
+            events.append(("fit",))
+
+    host = SimpleNamespace(root=SimpleNamespace(show_portrait=True), tray=Tray(), talk_press=None)
+    host.panel_layout = lambda: App.panel_layout(host)
+    host.save_panel_preferences = lambda **changes: events.append(("save", changes))
+    assert App.set_panel_layout(host, "portrait") is False and events == []
+    assert App.set_panel_layout(host, "text") is True
+    assert events == [("save", {"show_portrait": False, "panel_layout": "text"}), ("refresh",), ("fit",)]
+    assert host.root.show_portrait is False and host.tray.rendered is None
+    events.clear()
+    assert App.set_panel_layout(host, "pill") is True
+    assert events == [("save", {"show_portrait": None, "panel_layout": "pill"}), ("compact", True)]
+    events.clear()
+    assert App.set_panel_layout(host, "portrait") is True
+    assert events == [("save", {"show_portrait": None, "panel_layout": None}), ("compact", False)]
+    assert App.set_panel_layout(host, "bogus") is False
 
 
 def test_inbox_preview_rows_open_their_thread(tk_host):

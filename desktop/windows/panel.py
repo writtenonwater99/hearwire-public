@@ -89,14 +89,6 @@ def portrait_shown(tray):
     return getattr(tray.root, "show_portrait", True) is not False
 
 
-AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "gemini": "Gemini CLI"}
-
-
-def agent_name(agent):
-    agent = plain(agent or "", 48).strip()
-    return AGENT_NAMES.get(agent.lower(), agent)
-
-
 def hero_motion(theme):
     """Hero rings, waveforms and word captions move only when Windows and Low resource allow it."""
     return lambda: not getattr(theme, "low_resource", False) and getattr(theme, "mode", "") != "contrast"
@@ -139,18 +131,45 @@ def glass_hook(theme):
 
 
 def hero_face(heading, *, compact):
-    """Host the Talk portrait in the voice ring (+ the lime name badge when expanded)."""
+    """Host the Talk portrait as a clean circle: no voice ring, no name badge."""
     from .hero import VoiceFace
 
     theme, model = heading.theme, heading.model
     heading.portrait.update_idletasks()
     size = max(heading.portrait.winfo_reqwidth(), heading.portrait.winfo_reqheight())
     voice = model.get("playback_voice_name") or model.get("default_voice_name") or DEFAULT_VOICE_NAME
-    face = VoiceFace(heading.portrait_column if compact else heading.surface, theme.hero_colors, size=size,
-                     voice=voice, motion=hero_motion(theme), badge=not compact,
-                     badge_font=theme.text_font(11, strong=True), ring_width=max(2, theme.px(2)),
-                     margin=theme.px(5) if compact else None, growth=.08 if compact else None)
-    return face
+    return VoiceFace(heading.portrait_column if compact else heading.surface, theme.hero_colors, size=size,
+                     voice=voice, margin=theme.px(1))
+
+
+def layout_switcher(tray, body, *, after):
+    """Portrait / Text only / Pill strip, right on the unpinned panel (as the Mac panel has).
+
+    A pick saves the layout and rebuilds the panel once, after the click finishes."""
+    from tkinter import StringVar, ttk
+    from .hero import Segmented
+    from .skin import LAYOUT_ORDER, LAYOUTS
+
+    app, theme = tray.controller, tray.root.theme
+    if getattr(tray, "pinned", False) or not hasattr(app, "set_panel_layout"):
+        return None
+    px = theme.px
+    row = ttk.Frame(body)
+    row.pack(fill="x", after=after, pady=(px(8), 0))
+    current = app.panel_layout() if hasattr(app, "panel_layout") else "portrait"
+    choice = StringVar(master=row, value=current)
+
+    def pick(key):
+        if key != current:
+            tray._select(lambda: app.set_panel_layout(key))
+
+    switcher = Segmented(row, theme.hero_colors, [(key, LAYOUTS[key]) for key in LAYOUT_ORDER], choice,
+                         font=theme.text_font(11, strong=True), height=px(24), on_pick=pick, name="Layout")
+    switcher.canvas.pack(fill="x")
+    switcher.canvas.focus_key = "panel-layout"
+    tray.tooltip(switcher.canvas, "Layout: Portrait, Text only or Pill strip")
+    row.switcher = switcher
+    return row
 
 
 def inbox_preview(tray, body, model):
@@ -255,7 +274,7 @@ class PlaybackHeading:
             self.portrait_player = MicFace(self.portrait, self.theme, self.compact, model)
             tray.tooltip(self.portrait, "Talk")
         self.portrait_player.show_still()
-        # Portrait layout: the face sits in a pulsing voice ring with the lime name badge.
+        # Portrait layout: a clean circular face, with no ring or name badge around it.
         self.face = hero_face(self, compact=self.compact) if self.show_portrait else None
         if self.compact:
             self.place_face()
@@ -286,12 +305,13 @@ class PlaybackHeading:
         self.title.pack(side="left")
         self.wave = None
         if not compact:
-            from .hero import WaveBars
+            from .hero import WaveRibbon
             from .portrait import EYE_STEPS
 
-            self.wave = WaveBars(text, self.theme.hero_colors, bars=18, height=px(22), bar_width=max(2, px(4)),
-                                 gap=max(1, px(3)), motion=hero_motion(self.theme),
-                                 level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
+            # A smooth ribbon in the theme's wave colour, where the bars used to sit.
+            self.wave = WaveRibbon(text, self.theme.hero_colors, width=px(124), height=px(22),
+                                   line_width=max(2, px(2)), motion=hero_motion(self.theme),
+                                   level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
             self.wave.canvas.pack(anchor="w", pady=(px(4), px(2)))
         line = ttk.Frame(text)
         line.pack(fill="x", pady=(px(1), 0))
@@ -734,11 +754,12 @@ def speaker_bar_button(tray, footer, content, model):
 def output_controls(tray, body, model, *, compact=False):
     from tkinter import StringVar, ttk
     from .glass_ink import watch_control_art
-    from .glass_text import text_image, png
+    from .glass_text import png
 
     app, theme = tray.controller, tray.root.theme
     px = theme.px
     playback = PlaybackHeading(tray, body, model, compact=compact)
+    playback.layout_row = None if compact else layout_switcher(tray, body, after=playback.surface)
     if not compact:
         speaker_note = ttk.Label(body, style="NoteMeta.TLabel", wraplength=px(350))
         mute_note = ttk.Label(body, style="NoteMeta.TLabel", wraplength=px(350))
@@ -804,7 +825,6 @@ def output_controls(tray, body, model, *, compact=False):
             watch_control_art(theme, control, lambda: theme.alpha_icon(glyph, ink=ink(), gap=0), native)
             return
         from tkinter import PhotoImage
-        from PIL import Image
 
         original = control.cget("image"), control.cget("compound")
         cached = {}
@@ -817,18 +837,11 @@ def output_controls(tray, body, model, *, compact=False):
                 palette = signature
                 cached.clear()
             if ink not in cached:
+                # Icon only, as on the Mac; the name stays in the tooltip and accessible name.
                 mark = theme.alpha_icon(glyph, size=16, ink=ink)
                 if mark is None:
                     return None
-                try:
-                    words = text_image(theme, name, theme.text_font(12, strong=True), theme.colors[ink], smooth=True)
-                except (OSError, ValueError, KeyError):
-                    return None
-                height = max(mark.height, words.height)
-                combined = Image.new("RGBA", (mark.width + px(2) + words.width, height))
-                combined.alpha_composite(mark, (0, (height - mark.height) // 2))
-                combined.alpha_composite(words, (mark.width + px(2), (height - words.height) // 2))
-                cached[ink] = combined
+                cached[ink] = mark
             return cached[ink]
 
         def native():
@@ -841,6 +854,8 @@ def output_controls(tray, body, model, *, compact=False):
                 control.action_art = ()
 
         native()
+        control.accessible_name = name
+        tray.tooltip(control, name)
         control.bind("<Destroy>", lambda _event: setattr(control, "action_art", ()), add="+")
         watch_control_art(theme, control, lambda: render("dim" if control.instate(["disabled"]) else "fg"), native)
 
@@ -1303,34 +1318,15 @@ def render_header(tray, content, model, *, before=None, home=False):
         tray.drag_header(header)
         tray.drag_header(brand)
         if model["connection"] in ("Connected", "Local"):
-            state = caption(theme, header, "●", ink="work_fg" if theme.accent_colors else "fg",
-                            size=9, cursor="hand2")
-            state.configure(padx=px(6), pady=px(4))
-            state.accessible_name = model["connection"]
+            # A clean header: no online dot. The brand still names the connection on hover.
+            brand.accessible_name = f"Hearwire · {model['connection']}"
             tray.tooltip(brand, model["connection"])
-            tray.tooltip(state, f"{model['connection']} · Opens Health")
-            state.bind("<ButtonRelease-1>", lambda _e: (tray._select(tray.controller.show_health), "break")[1])
-            state.grid(row=0, column=1, sticky="w", padx=px(2))
         else:
             tone = "Problem" if model["connection"] == "Hub unavailable" else "Finished"
             state = theme.status(header, model["connection"], tone)
             state.configure(cursor="hand2")
             state.bind("<ButtonRelease-1>", lambda _e: (tray._select(tray.controller.show_health), "break")[1])
             state.grid(row=0, column=1, sticky="e", padx=px(6))
-    agent = agent_name(model.get("heading_agent")) if home and model.get("connected") else ""
-    if agent:
-        from .brand_icons import brand_photo
-        from .hero import Pill
-
-        pill = Pill(header, theme.hero_colors, agent, fill="chip", ink="muted", font=theme.text_font(12),
-                    image=brand_photo(theme, model.get("heading_agent") or "", model.get("heading_model") or "",
-                                      size=14),
-                    pad=(px(8), px(3)), gap=px(6))
-        pill.canvas.accessible_name = f"Agent: {agent}"
-        pill.canvas.grid(row=0, column=1, sticky="e", padx=(px(6), px(6)))
-        content.agent_pill = pill
-        if not pinned:
-            tray.drag_header(pill.canvas)
     if home and model["connection"] != "Not paired":
         slot = ttk.Frame(header)
         slot.grid(row=0, column=2, sticky="e")
@@ -1725,7 +1721,8 @@ def render(tray, content, model):
             playback.captions = Captions(tray, body, middle, speaker_root,
                                          lambda: playback.permit_meter() and
                                          playback.model.get("output_pending") != ("mute", True),
-                                         playing=playback.caption_playing, heading=playback.surface)
+                                         playing=playback.caption_playing,
+                                         heading=getattr(playback, "layout_row", None) or playback.surface)
             layout()
             if content.speaker_popup is not None and content.speaker_popup.winfo_manager():
                 content.speaker_popup.lift()

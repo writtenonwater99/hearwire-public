@@ -1,5 +1,5 @@
-"""Canvas pieces of the "Make it yours" panel: voice ring + name badge, waveform, word captions,
-inline inbox preview, rounded pills and the Sound mix EQ.
+"""Canvas pieces of the "Make it yours" panel: the clean portrait host, the smooth wave ribbon,
+inline inbox preview, rounded pills, the layout switcher and the Sound mix EQ.
 
 Plain Tk only (no ttk styles, no Windows calls), so each piece draws and animates under any Tk.
 Every piece reads its colours from a skin palette (`skin.skin_palette`) and animates only while
@@ -79,7 +79,7 @@ class TextHook:
 
 
 class Pill:
-    """A rounded label: the lime name badge, the header agent pill, a mono "PINNED" tag."""
+    """A rounded label, such as the mono "PINNED" tag."""
 
     def __init__(self, parent, palette, text="", *, fill="chip", ink="muted", font=None, image=None,
                  pad=(8, 2), gap=5, radius=None, text_hook=None):
@@ -131,117 +131,59 @@ class Pill:
         self.size = width, height
 
 
-class VoiceFace(_Animated):
-    """The circular portrait host: a pulsing voice ring while speaking and a lime name badge.
+class VoiceFace:
+    """A clean circular portrait host: no voice ring and no name badge.
 
     The portrait widget itself (the Talk button) stays a child of `parent`; it is placed in the
-    ring's centre with `host`, so its focus, tap and accessibility wiring are unchanged."""
+    canvas centre with `host`, so its focus, tap and accessibility wiring are unchanged."""
 
-    def __init__(self, parent, palette, *, size, voice="Bella", motion=None, badge=True, badge_font=None,
-                 ring_width=2, text_hook=None, margin=None, growth=None):
-        self.palette, self.size, self.voice, self.badge = palette, size, voice, badge
-        self.ring_width = ring_width
-        self.badge_font = badge_font or ("TkDefaultFont", 8, "bold")
-        self.text_hook = text_hook or TextHook()
+    def __init__(self, parent, palette, *, size, voice="Bella", motion=None, margin=None, **_unused):
+        self.palette, self.size, self.voice = palette, size, voice
         self.speaking = False
-        self.growth = skin.RING_GROWTH if growth is None else growth
-        self.margin = max(6, round(size * self.growth / 2) + 6) if margin is None else margin
-        badge_room = 10 if badge else 0
-        self.width = size + 2 * self.margin
-        self.height = size + 2 * self.margin + badge_room
-        canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
-                        width=self.width, height=self.height, takefocus=False)
+        self.margin = 2 if margin is None else margin
+        self.width = self.height = size + 2 * self.margin
+        self.canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
+                             width=self.width, height=self.height, takefocus=False)
         self.hosted = None
-        self._start_animation(canvas, motion)
-        self.frame(0, False)
-
-    @property
-    def ring_colour(self):
-        return skin.VOICE_RINGS.get(self.voice, skin.LAVENDER)
 
     def host(self, widget):
         if self.hosted is widget:
             return
         self.hosted = widget
-        self.canvas.create_window(self.width / 2, self.margin + self.size / 2, window=widget, anchor="center",
-                                  tags=("face",))
+        self.canvas.create_window(self.width / 2, self.height / 2, window=widget, anchor="center", tags=("face",))
         try:
             widget.lift(self.canvas)
         except Exception:
             pass
 
     def set_voice(self, voice):
-        if voice and voice != self.voice:
+        if voice:
             self.voice = voice
-            self.frame(time.monotonic() - self.started, False)
 
     def set_palette(self, palette):
         self.palette = palette
         self.canvas.configure(background=palette["bg"])
-        self.frame(time.monotonic() - self.started, False)
 
     def set_speaking(self, speaking):
-        speaking = bool(speaking)
-        if speaking != self.speaking:
-            self.speaking = speaking
-            self.started = time.monotonic()
-            self.kick()
-
-    def wants_motion(self):
-        return self.speaking
-
-    def ring_state(self, t, moving):
-        if not self.speaking:
-            return 1., .55
-        scale, opacity = skin.ring_pulse(t, motion=moving)
-        return 1 + (scale - 1) * self.growth / skin.RING_GROWTH, opacity
-
-    def frame(self, t, moving):
-        canvas, p = self.canvas, self.palette
-        canvas.delete("ring", "badge")
-        scale, opacity = self.ring_state(t, moving)
-        cx, cy = self.width / 2, self.margin + self.size / 2
-        radius = (self.size / 2 + 4) * scale
-        if opacity > .02:
-            colour = skin.mix(self.ring_colour, p["bg"], opacity)
-            canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, outline=colour,
-                               width=self.ring_width, tags=("ring",))
-        if self.speaking and moving:
-            # A steady inner ring keeps the face framed while the outer one breathes out.
-            inner = self.size / 2 + 4
-            canvas.create_oval(cx - inner, cy - inner, cx + inner, cy + inner,
-                               outline=skin.mix(self.ring_colour, p["bg"], .55), width=self.ring_width, tags=("ring",))
-        if self.badge and self.voice:
-            self.draw_badge(cx, cy + self.size / 2 + 8)
-        canvas.tag_raise("badge")
-
-    def draw_badge(self, cx, bottom):
-        from tkinter import font as tkfont
-
-        canvas, p = self.canvas, self.palette
-        face = tkfont.Font(root=canvas, font=self.badge_font)
-        text_w, text_h = face.measure(self.voice), face.metrics("linespace")
-        width, height = text_w + 16, text_h + 2
-        x1, y1 = cx - width / 2, bottom - height
-        _round_rect(canvas, x1, y1, x1 + width, bottom, height / 2, fill=p.get("lime", skin.LIME), outline="",
-                    tags=("badge",))
-        item = self.text_hook(canvas, cx, y1 + height / 2, self.voice, self.badge_font,
-                              p.get("lime_ink", skin.LIME_INK), anchor="center")
-        canvas.addtag_withtag("badge", item)
+        self.speaking = bool(speaking)
 
 
-class WaveBars(_Animated):
-    """Vertical-bar waveform (hwc-wave): lavender on dark, #73459C on light; still under no motion."""
+class WaveRibbon(_Animated):
+    """A smooth, tapered sine ribbon in the theme's wave colour (Frosted dark/light, Clear glass,
+    High Contrast). A soft back strand in `wave_low` trails the bright front strand; both are
+    spline-smoothed canvas lines. Under Reduce Motion or Low resource it holds one still curve."""
 
-    def __init__(self, parent, palette, *, bars=18, height=26, bar_width=4, gap=3, motion=None, level=None):
-        self.palette, self.bars, self.bar_h, self.bar_w, self.gap = palette, bars, height, bar_width, gap
-        self.level = level
+    def __init__(self, parent, palette, *, width=124, height=26, samples=skin.RIBBON_SAMPLES, line_width=2,
+                 motion=None, level=None):
+        self.palette, self.ribbon_w, self.ribbon_h = palette, width, height
+        self.samples, self.line_width, self.level = samples, line_width, level
         self.speaking = False
-        width = bars * bar_width + (bars - 1) * gap
+        self.amplitude = skin.RIBBON_IDLE
+        self.last = None
+        self.points = []
         canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
                         width=width, height=height, takefocus=False)
         self._start_animation(canvas, motion)
-        self.heights = []
         self.frame(0, False)
 
     def set_palette(self, palette):
@@ -253,106 +195,48 @@ class WaveBars(_Animated):
         speaking = bool(speaking)
         if speaking != self.speaking:
             self.speaking = speaking
-            self.kick() if speaking else self.frame(0, False)
+            self.last = None
+            self.kick() if speaking and self.motion() else self.frame(0, False)
 
     def wants_motion(self):
-        return self.speaking
+        # Keep easing down to the idle line after speech ends, then stop.
+        return self.speaking or abs(self.amplitude - skin.RIBBON_IDLE) > .01
+
+    def colours(self):
+        p = self.palette
+        front = p.get("wave", skin.LAVENDER)
+        back = p.get("wave_low", front)
+        try:
+            back = skin.mix(back, p["bg"], .7)
+        except (KeyError, TypeError, ValueError):
+            pass
+        return front, back
 
     def frame(self, t, moving):
-        canvas = self.canvas
         level = self.level() if callable(self.level) else None
-        self.heights = skin.wave_heights(t, self.bars, speaking=self.speaking, motion=moving, level=level)
-        canvas.delete("bar")
-        ink = self.palette.get("wave", skin.LAVENDER)
-        middle = self.bar_h / 2
-        for index, value in enumerate(self.heights):
-            x = index * (self.bar_w + self.gap)
-            half = max(1, self.bar_h * value / 2)
-            _round_rect(canvas, x, middle - half, x + self.bar_w, middle + half, self.bar_w / 2,
-                        fill=ink, outline="", tags=("bar",))
-
-
-def draw_caption_runs(canvas, x, y, runs, *, font, palette, text_hook=None, chip_pad=2):
-    """Draw one caption line's runs at (x, y): spoken = primary ink, now = lime chip, ahead = muted.
-
-    Returns (items, next_x)."""
-    from tkinter import font as tkfont
-
-    hook = text_hook or TextHook()
-    face = font if hasattr(font, "measure") else tkfont.Font(root=canvas, font=font)
-    space = face.measure(" ")
-    line_h = face.metrics("linespace")
-    items = []
-    for index, (kind, text) in enumerate(runs):
-        if index:
-            x += space
-        width = face.measure(text)
-        if kind == "now":
-            items.append(_round_rect(canvas, x - chip_pad, y, x + width + chip_pad, y + line_h, 3,
-                                     fill=palette.get("lime", skin.LIME), outline=""))
-            ink = palette.get("lime_ink", skin.LIME_INK)
+        target = skin.ribbon_amplitude(speaking=self.speaking, motion=moving, level=level)
+        now = time.monotonic()
+        if moving and self.last is not None:
+            self.amplitude = skin.ribbon_ease(self.amplitude, target, now - self.last)
         else:
-            ink = palette["fg"] if kind == "spoken" else palette["muted"]
-        items.append(hook(canvas, x, y, text, font, ink))
-        x += width
-    return items, x
-
-
-class WordCaption(_Animated):
-    """A self-contained live caption: words light up one by one (spoken ink, lime chip on the
-    current word, secondary ink ahead). Used by the pill/hero previews; Home's caption log uses
-    `draw_caption_runs` with the same rules."""
-
-    def __init__(self, parent, palette, *, width, font, lines=2, motion=None, text_hook=None):
-        from tkinter import font as tkfont
-
-        self.palette, self.font, self.text_hook = palette, font, text_hook
-        self.words, self.line_started = [], time.monotonic()
-        self.wrap = width
-        face = tkfont.Font(root=parent, font=font)
-        self.line_h = face.metrics("linespace") + 2
-        canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
-                        width=width, height=self.line_h * lines, takefocus=False)
-        self._start_animation(canvas, motion)
-        self.cursor = 0
-        self.frame(0, False)
-
-    def say(self, text):
-        self.words = str(text or "").split()
-        self.line_started = time.monotonic()
-        self.kick()
-
-    def wants_motion(self):
-        return self.cursor < len(self.words)
-
-    def lines(self):
-        from tkinter import font as tkfont
-
-        face = tkfont.Font(root=self.canvas, font=self.font)
-        lines, line, used = [], [], 0
-        space = face.measure(" ")
-        for word in self.words:
-            width = face.measure(word)
-            if line and used + space + width > self.wrap:
-                lines.append(line)
-                line, used = [], 0
-            used += (space if line else 0) + width
-            line.append(word)
-        if line:
-            lines.append(line)
-        return lines
-
-    def frame(self, _t, moving):
+            self.amplitude = target
+        self.last = now if moving else None
+        clock = t if moving else 0.
+        width, middle = self.ribbon_w, self.ribbon_h / 2
+        reach = max(1., middle - self.line_width - 1)
+        front_ink, back_ink = self.colours()
         canvas = self.canvas
-        canvas.delete("all")
-        elapsed = time.monotonic() - self.line_started
-        self.cursor = skin.word_cursor(elapsed, len(self.words), motion=bool(self.motion()))
-        offset = 0
-        for row, words in enumerate(self.lines()):
-            runs = skin.caption_runs(words, self.cursor - offset)
-            draw_caption_runs(canvas, 2, row * self.line_h, runs, font=self.font, palette=self.palette,
-                              text_hook=self.text_hook)
-            offset += len(words)
+        canvas.delete("wave")
+        strands = ((back_ink, skin.wave_ribbon(clock, self.samples, amplitude=self.amplitude * .7, phase=2.1),
+                    max(1, self.line_width - .5)),
+                   (front_ink, skin.wave_ribbon(clock, self.samples, amplitude=self.amplitude), self.line_width))
+        for ink, values, line_width in strands:
+            coords = []
+            for index, value in enumerate(values):
+                coords += (round(index * (width - 2) / (self.samples - 1) + 1, 2), round(middle - value * reach, 2))
+            canvas.create_line(*coords, fill=ink, width=line_width, smooth=True, splinesteps=16,
+                               capstyle="round", joinstyle="round", tags=("wave",))
+        self.points = values
 
 
 class InboxPreview:

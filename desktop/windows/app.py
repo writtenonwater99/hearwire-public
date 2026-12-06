@@ -2962,6 +2962,30 @@ class App:
         return layout_after_resize(getattr(self.tray, "compact", False) is True,
                                    getattr(self.root, "show_portrait", True) is not False)
 
+    def set_panel_layout(self, layout):
+        """Portrait, Text only or Pill strip, picked from the panel's own switcher.
+
+        Saves the same flags Settings → Design saves and rebuilds the panel once."""
+        from .skin import LAYOUTS, layout_preferences
+
+        if layout not in LAYOUTS or layout == self.panel_layout():
+            return False
+        if self.talk_press is not None:
+            return False
+        flags = layout_preferences(layout)
+        show, compact = flags["show_portrait"], flags["tray_compact"]
+        portrait_changed = (getattr(self.root, "show_portrait", True) is not False) is not show
+        self.save_panel_preferences(show_portrait=None if show else False,
+                                    panel_layout=None if layout == "portrait" else layout)
+        self.root.show_portrait = show
+        if getattr(self.tray, "compact", False) is not compact and hasattr(self.tray, "set_compact"):
+            self.tray.set_compact(compact)     # Saves tray_compact and rebuilds.
+        elif portrait_changed and self.tray.popup is not None:
+            self.tray.rendered = None
+            self.tray.refresh_top()
+            self.tray.fit_panel()
+        return True
+
     def preview_backdrop(self, value):
         show = getattr(self.root, "set_backdrop_opacity", None)
         if show is not None:

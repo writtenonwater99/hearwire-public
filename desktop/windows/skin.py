@@ -9,13 +9,12 @@ Colours and timings come from hearwire-site customize.css / customize.js:
 
 High Contrast never takes a skin: `skin_palette` returns the contrast palette untouched.
 """
-from math import cos, exp, pi, sin
+from math import exp, pi, sin
 from typing import NamedTuple
 
 LIME = "#EEFF75"
 LIME_INK = "#211B29"
 LAVENDER = "#D9BCFA"
-VOICE_RINGS = {"Bella": LAVENDER, "Diana": "#FFB3C8"}
 
 
 class Skin(NamedTuple):
@@ -34,9 +33,9 @@ class Skin(NamedTuple):
     control_line: str
     wave: str
     wave_low: str
-    active: str          # Online dot, working rows ("emerald").
+    active: str          # Working rows ("emerald").
     need: str            # Needs You rows ("amber").
-    chip: str            # Agent pill, Mute/Skip buttons, selected inbox row: ink at ~10 % over the surface.
+    chip: str            # Mute/Skip buttons, selected inbox row: ink at ~10 % over the surface.
 
 
 SKINS = {
@@ -117,7 +116,7 @@ def skin_palette(skin, mode, palette, *, glass=False):
 
 
 def hero_palette(skin, mode, colors):
-    """Colours for the hero pieces (ring, badge, waveform, chips, inbox) on the live palette.
+    """Colours for the hero pieces (wave ribbon, chips, switcher, inbox) on the live palette.
 
     Without a chosen skin the accents follow Windows' light/dark; High Contrast maps every accent
     to the system's own highlight and text colours so nothing relies on the brand palette."""
@@ -154,73 +153,49 @@ def layout_after_resize(compact, show_portrait):
     return "pill" if compact else ("portrait" if show_portrait else "text")
 
 
-# ---------------------------------------------------------------- captions
+# ---------------------------------------------------------------- wave ribbon
 
-WORD_SECONDS = .28   # customize.js: one caption word every 280 ms.
-
-
-def word_cursor(elapsed, total, *, motion=True, seconds=WORD_SECONDS):
-    """Index of the word being spoken `elapsed` seconds into a line; `total` means all spoken.
-
-    Without motion (Reduce Motion, low resource) the whole line shows as spoken at once,
-    as the site does under prefers-reduced-motion."""
-    if not motion or total <= 0:
-        return max(0, total)
-    return max(0, min(total, int(max(0., elapsed) / seconds + 1e-9)))
+RIBBON_SAMPLES = 48
+RIBBON_IDLE = .08      # A calm, nearly flat line between lines.
+RIBBON_STILL = .45     # Reduce Motion / Low resource: one still, gentle curve while speaking.
+RIBBON_EASE = 7.       # Amplitude easing rate (1/s): no jumps between frames.
 
 
-def caption_runs(words, cursor):
-    """Split `words` into ("spoken" | "now" | "ahead", text) runs around `cursor`.
-
-    Spoken words take the primary ink, the word under the cursor the lime chip, the rest the
-    secondary ink. Adjacent words of one kind merge so a renderer draws few items."""
-    runs = []
-    for index, word in enumerate(words):
-        kind = "spoken" if index < cursor else "now" if index == cursor else "ahead"
-        if runs and runs[-1][0] == kind and kind != "now":
-            runs[-1] = (kind, runs[-1][1] + " " + word)
-        else:
-            runs.append((kind, word))
-    return runs
+def ribbon_envelope(x):
+    """0 at both ends, 1 in the middle: a soft taper so the ribbon never ends in a hard edge."""
+    return sin(pi * max(0., min(1., x))) ** 1.6
 
 
-# ---------------------------------------------------------------- motion
-
-RING_PERIOD = 1.8      # @keyframes hwc-ring 1.8s ease-out infinite
-RING_GROWTH = .22
-
-
-def ring_pulse(t, *, motion=True):
-    """(scale, opacity) of the speaking ring at `t` seconds; a still ring at .55 without motion."""
-    if not motion:
-        return 1., .55
-    phase = (t % RING_PERIOD) / RING_PERIOD
-    eased = 1 - (1 - phase) ** 3
-    return 1 + RING_GROWTH * eased, .7 * (1 - eased)
-
-
-_WAVE_TIMING = ((-.2, 1.1), (-.55, 1.1), (-.8, .9), (0., 1.1))   # nth-child(4n+1..4n) delays/durations
-IDLE_BAR = .18
-STILL_BAR = .55
-
-
-def wave_heights(t, count, *, speaking, motion=True, level=None):
-    """Bar scales 0..1 for the panel waveform (hwc-wave: .2 -> 1 -> .2, staggered)."""
+def ribbon_amplitude(*, speaking, motion=True, level=None):
+    """The ribbon's target amplitude (0..1 of the half height)."""
     if not speaking:
-        return [IDLE_BAR] * count
+        return RIBBON_IDLE
     if not motion:
-        return [STILL_BAR] * count
-    heights = []
-    for index in range(count):
-        delay, duration = _WAVE_TIMING[index % 4]
-        if (index + 1) % 5 == 0:
-            delay, duration = -.35, 1.3
-        phase = ((t - delay) % duration) / duration
-        value = .2 + .8 * (.5 - .5 * cos(2 * pi * phase))
-        if level is not None:
-            value = .2 + (value - .2) * max(.15, min(1., level))
-        heights.append(round(value, 4))
-    return heights
+        return RIBBON_STILL
+    if level is None:
+        return .85
+    return .3 + .7 * max(.15, min(1., level))
+
+
+def ribbon_ease(current, target, dt, rate=RIBBON_EASE):
+    k = 1 - exp(-max(0., dt) * rate)
+    return current + (target - current) * k
+
+
+def wave_ribbon(t, samples, *, amplitude, phase=0.):
+    """`samples` offsets in -1..1: three blended sines under a tapered envelope.
+
+    Smooth by construction (no per-sample noise), so a spline through the points reads as one
+    silky curve. `t` only shifts phases; t = 0 is the still curve."""
+    samples = max(2, int(samples))
+    values = []
+    for index in range(samples):
+        x = index / (samples - 1)
+        y = (.62 * sin(2 * pi * 1.25 * x - t * 4.2 + phase)
+             + .28 * sin(2 * pi * 2.1 * x + t * 2.7 + phase * 1.7)
+             + .10 * sin(2 * pi * 3.4 * x - t * 6.1 + phase * .5))
+        values.append(round(max(-1., min(1., amplitude * ribbon_envelope(x) * y)), 4))
+    return values
 
 
 # ---------------------------------------------------------------- sound mix
