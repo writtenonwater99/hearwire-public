@@ -38,7 +38,15 @@ Hearwire reads AI coding agents’ replies and permission alerts aloud. It synth
 
 Paste this prompt into your coding agent on the computer you want to set up. One computer can run several agents and play all their replies. If you already have a hub, that computer can also send replies to your chosen speaker.
 
-> Set up Hearwire so I can hear my agents. Reuse my Hearwire checkout, clone https://github.com/writtenonwater99/hearwire-public, or download https://hearwire.com/downloads/hearwire-core-1.0.zip and verify it against https://hearwire.com/downloads/SHA256SUMS.txt before extracting it. Then follow SETUP.md. Check which agents I use and where I want to listen. Show the dry run and ask before making changes. Finish by checking that I hear a reply from each agent I chose.
+```text
+Set up Hearwire so I can hear my agents. Reuse my Hearwire checkout, clone
+https://github.com/writtenonwater99/hearwire-public, or download
+https://hearwire.com/downloads/hearwire-core-1.0.zip and verify it against
+https://hearwire.com/downloads/SHA256SUMS.txt before extracting it. Then
+follow SETUP.md. Check which agents I use and where I want to listen. Show
+the dry run and ask before making changes. Finish by checking that I hear a
+reply from each agent I chose.
+```
 
 Your agent follows [SETUP.md](SETUP.md). It shows a dry run first and asks before downloads, changes to agent settings, background services, or anything that needs a password or a restart. It finishes when you have heard a reply from each agent you chose.
 

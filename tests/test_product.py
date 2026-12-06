@@ -660,8 +660,11 @@ def test_doctor_reports_local_t3_cli_json_capability(monkeypatch, capsys, tmp_pa
 
 
 def test_setup_prompt_and_repository_are_the_same_everywhere():
+    import re
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    prompt, = [line[2:] for line in readme.splitlines() if line.startswith("> Set up Hearwire")]
+    match = re.search(r"```text\n(Set up Hearwire[\s\S]*?)\n```", readme)
+    assert match is not None, "README.md should contain the copyable ```text setup prompt"
+    prompt = " ".join(match.group(1).split())
     assert all(term in prompt for term in ("github.com/writtenonwater99/hearwire-public", "SETUP.md", "dry run",
                                            "where I want to listen", "each agent"))
     setup = (ROOT / "SETUP.md").read_text(encoding="utf-8")
