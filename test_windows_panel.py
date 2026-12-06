@@ -259,7 +259,7 @@ def test_playback_heading_shows_only_the_selected_laptops_actual_thread(tk_root,
         tk_root.update_idletasks()
         assert heading.title_row.winfo_reqheight() == title_height
         assert heading.status.cget("text") == "Now speaking"
-        assert heading.title.accessible_name == frame.title and heading.detail.accessible_name == "Codex · Heart"
+        assert heading.title.accessible_name == frame.title and heading.detail.cget("text") == ""
         assert heading.mark.winfo_manager() == "pack"
         # The final meter frame settles in place even if the hub's playing flag lags.
         lights = heading.lights
@@ -272,7 +272,7 @@ def test_playback_heading_shows_only_the_selected_laptops_actual_thread(tk_root,
         now[0] += 1.
         lights.refresh()
         assert heading.status.cget("text") == "Last spoken"
-        assert heading.title.accessible_name == frame.title and heading.detail.accessible_name == "Codex · Heart"
+        assert heading.title.accessible_name == frame.title and heading.detail.cget("text") == ""
         assert not heading.mark.winfo_manager()
         heading.update(model)
         assert heading.status.cget("text") == "Last spoken"
@@ -280,7 +280,10 @@ def test_playback_heading_shows_only_the_selected_laptops_actual_thread(tk_root,
         lights.refresh()
         assert heading.title.accessible_name == "A different thread" and heading.status.cget("text") == "Now speaking"
         heading.update(dict(model, speaker_id="mac"))
-        assert heading.status.accessible_name == "Ready" and not heading.mark.winfo_manager()
+        # Idle and connected: no "Ready" word and no voice or device name; the stack folds to the wave.
+        assert heading.status.cget("text") == "" and heading.title.cget("text") == ""
+        assert heading.detail.cget("text") == "" and not heading.mark.winfo_manager()
+        assert heading.collapsed and not heading.tag.winfo_manager() and not heading.title_row.winfo_manager()
         heading.update(dict(model, muted=True))
         assert heading.title.accessible_name == "Speaker muted" and not heading.mark.winfo_manager()
         recording = dict(model, mic=True, capture_target="To Codex · Budget app", capture_label="Codex · Budget app")
@@ -536,9 +539,10 @@ def test_voice_event_updates_home_in_place_at_fixed_size(tk_root, tmp_path, monk
         tray.paint_top()
         home = tray.pages.home
         rows = list(descendants(home))
-        voice = next(w for w in rows if getattr(w, "accessible_name", "") == "Bella · Desk")
-        title_text = {"idle": "Ready", "muted": "Speaker muted", "speaking": "Voice playback"}[mode]
-        title = next(w for w in rows if getattr(w, "accessible_name", "") == title_text)
+        # The panel never names the voice: the detail row is only the brand and OS icons.
+        assert not any(getattr(w, "accessible_name", "") in ("Bella · Desk", "Bella") for w in rows)
+        title_text = {"idle": None, "muted": "Speaker muted", "speaking": "Voice playback"}[mode]
+        title = next((w for w in rows if getattr(w, "accessible_name", "") == title_text), None) if title_text else None
         wake = next(w for w in rows if w.winfo_class() == "TCheckbutton" and "Wake phrase" in w.cget("text"))
         assert wake.cget("text") == "Wake phrase: “Hey Bella”"
         mute = next(w for w in rows if getattr(w, "focus_key", "") == "mute")
@@ -547,8 +551,8 @@ def test_voice_event_updates_home_in_place_at_fixed_size(tk_root, tmp_path, monk
 
         app.event("voices", {"default": "george"})
         tray.paint_top()
-        assert voice.cget("text") == voice.accessible_name == "George · Desk"
-        assert title.cget("text") == title_text
+        assert not any("George" in str(getattr(w, "accessible_name", "")) for w in descendants(home))
+        assert title is None or title.cget("text") == title_text
         assert mute.cget("text") == ("Unmute" if mode == "muted" else "Mute")
         assert app.quick_menu()[1][0] == "Mute"
 
@@ -558,8 +562,6 @@ def test_voice_event_updates_home_in_place_at_fixed_size(tk_root, tmp_path, monk
         tk_root.update_idletasks()
         assert len(app.default_voice_name) == 40
         assert app.default_voice_name.startswith("G    W")
-        assert voice.cget("text").endswith("…")
-        assert voice.accessible_name == f"{app.default_voice_name} · Desk"
         assert dimensions == (home.winfo_reqwidth(), home.winfo_reqheight(), home.output_viewport.winfo_reqheight())
         assert set(rows) == set(descendants(home))
 
@@ -568,7 +570,7 @@ def test_voice_event_updates_home_in_place_at_fixed_size(tk_root, tmp_path, monk
         values = [(str(w.cget("text")) if "text" in w.keys() else "") + " " + getattr(w, "accessible_name", "")
                   for w in descendants(home)]
         assert not any(" is muted" in text or " is speaking" in text for text in values)
-        assert any(app.default_voice_name in text for text in values)
+        assert not any(app.default_voice_name in text for text in values)
         assert any("Waiting for the hub…" in text for text in values)
     finally:
         tray.popup = None

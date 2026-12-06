@@ -10,8 +10,8 @@ from .backdrop import KEYS as GLASS_KEYS, OUTER_LINES, Backdrop, glass_palette, 
 from .control_glyphs import CONTROL_GLYPHS, glyph_image, glyph_png
 from .glass_text import edge_ink, outline_image, png, shadow_image, watch_caption, watch_label
 from .glass_ink import GlassInk
-from .design import control_colours, glow_ink, mark_swatch
-from .skin import CONTROL_ROW, PILL_RADIUS, hero_palette, resolve_skin, skin_key, skin_mode, skin_palette
+from .design import DEFAULT_THEME, control_colours, glow_ink, mark_swatch
+from .skin import CONTROL_ROW, PILL_RADIUS, accent_wave, hero_palette, resolve_skin, skin_key, skin_mode, skin_palette
 from .press import held, keep_presses
 from .playback_motion import _allows_motion
 from .tray import _bind
@@ -186,7 +186,13 @@ class Theme:
     @property
     def hero_colors(self):
         """The live palette plus the hero accents (lime, ring, waveform, chips, inbox tones)."""
-        return hero_palette(getattr(self, "skin", None), self.mode, self.colors)
+        colours = hero_palette(getattr(self, "skin", None), self.mode, self.colors)
+        glow = getattr(self, "glow_colour", "") or ""
+        if (self.mode != "contrast" and getattr(self, "accent_colors", True) and glow.startswith("#")
+                and glow.upper() != DEFAULT_THEME.upper()):
+            # The owner's own theme colour (Settings > Design) drives the wave ribbon.
+            colours.update(accent_wave(glow, self.mode, colours))
+        return colours
 
     def mono_font(self, size, *, strong=True):
         """The site's JetBrains Mono role: Cascadia Mono, else Consolas, else Tk's fixed face."""
@@ -386,7 +392,7 @@ class Theme:
         s.configure("Tooltip.TLabel", background=p["card"], foreground=p["fg"],
                     font=self.text_font(12), padding=(self.px(8), self.px(4)))
         s.configure("TEntry", padding=5)
-        s.configure("Rule.TFrame", background=p["border"] if self.contrast else p.get("hairline", p["border"]))
+        s.configure("Rule.TFrame", background=p["border"] if self.contrast else p.get("soft_rule", p.get("hairline", p["border"])))
         s.configure("Panel.TFrame", borderwidth=1, relief="solid", bordercolor=p["outer_line"])
         s.configure("Native.Panel.TFrame", borderwidth=0)
         for name, trough in (("Vertical.TScrollbar", "bg"), ("Card.Vertical.TScrollbar", "card")):
@@ -885,7 +891,8 @@ class Theme:
         return max(1, round(logical * self.dpi / 96))
 
     def rule(self, parent, **packing):
-        line = ttk.Frame(parent, height=self.px(1), style="Rule.TFrame")
+        # One physical pixel at any scale: a soft hairline, never a heavy 2 px bar at 192 DPI.
+        line = ttk.Frame(parent, height=1, style="Rule.TFrame")
         line.pack(fill="x", **packing)
         return line
 

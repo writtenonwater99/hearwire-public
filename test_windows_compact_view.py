@@ -94,7 +94,7 @@ def test_compact_recording_fits_instruction_and_destination(compact_app, destina
     app.mic_active = True
     tray.rendered = None
     assert settle(tray) == size
-    expected = "Tap Bella to stop\n" + destination
+    expected = "Tap to stop\n" + destination
     detail = next(widget for widget in descendants(tray.pages.home)
                   if getattr(widget, "accessible_name", None) == expected)
     assert detail.cget("text") == expected

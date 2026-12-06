@@ -83,7 +83,7 @@ class TextHook:
 
 
 class Pill:
-    """A rounded label, such as the mono "PINNED" tag."""
+    """A rounded label, such as the quiet "PINNED" note."""
 
     def __init__(self, parent, palette, text="", *, fill="chip", ink="muted", font=None, image=None,
                  pad=(8, 2), gap=5, radius=None, text_hook=None):
@@ -182,11 +182,16 @@ class WaveRibbon(_Animated):
     Speech swells in and settles out over `skin.RIBBON_FADE` (~400 ms, cubic ease-out): amplitude
     and stroke opacity rise together, so starting or stopping a line never snaps. The canvas has a
     fixed size, so the ribbon never moves the layout. Under Reduce Motion or Low resource it holds
-    one still curve and changes state at once."""
+    one still curve and changes state at once.
+
+    `width` is the minimum: packed with fill="x", the ribbon stretches to its column on every
+    <Configure>. At rest (and on Clear glass while it fades) only the front strand shows, so no
+    dark back strand muddies the glass."""
 
     def __init__(self, parent, palette, *, width=124, height=26, samples=skin.RIBBON_SAMPLES, line_width=2,
                  motion=None, level=None):
         self.palette, self.ribbon_w, self.ribbon_h = palette, width, height
+        self.min_w = width
         self.samples, self.line_width, self.level = samples, line_width, level
         self.speaking = False
         self.amplitude = skin.RIBBON_IDLE
@@ -198,7 +203,16 @@ class WaveRibbon(_Animated):
         canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
                         width=width, height=height, takefocus=False)
         self._start_animation(canvas, motion)
+        canvas.bind("<Configure>", self.resize, add="+")
         self.frame(0, False)
+
+    def resize(self, event):
+        width = max(self.min_w, event.width)
+        if width == self.ribbon_w:
+            return
+        self.ribbon_w = width
+        if self.job is None:
+            self.frame(0, False)  # At rest: repaint now; while animating the next tick uses the new width.
 
     def set_palette(self, palette):
         self.palette = palette
@@ -230,12 +244,21 @@ class WaveRibbon(_Animated):
         ground = grounds(p)[0]
         share = self.opacity()
         try:
-            back = skin.mix(back, ground, .7 * share)
+            if p.get("skin") == "clear":
+                # Clear glass: the back strand fades toward the real glass tint with presence alone,
+                # never toward an opaque dark ground at its idle share.
+                back = skin.mix(back, ground, self.presence)
+            else:
+                back = skin.mix(back, ground, .7 * share)
             if share < .999:
                 front = skin.mix(front, ground, share)
         except (KeyError, TypeError, ValueError):
             pass
         return front, back
+
+    def back_visible(self):
+        """The trailing strand only shows while speech is present; idle is one clean line."""
+        return self.presence > .02
 
     def frame(self, t, moving):
         level = self.level() if callable(self.level) else None
@@ -264,12 +287,14 @@ class WaveRibbon(_Animated):
         strands = ((back_ink, skin.wave_ribbon(clock, self.samples, amplitude=self.amplitude * .7, phase=2.1),
                     max(1, self.line_width - .5)),
                    (front_ink, skin.wave_ribbon(clock, self.samples, amplitude=self.amplitude), self.line_width))
-        for ink, values, line_width in strands:
+        back_state = "normal" if self.back_visible() else "hidden"
+        for index_strand, (ink, values, line_width) in enumerate(strands):
             coords = []
             for index, value in enumerate(values):
                 coords += (round(index * (width - 2) / (self.samples - 1) + 1, 2), round(middle - value * reach, 2))
             canvas.create_line(*coords, fill=ink, width=line_width, smooth=True, splinesteps=16,
-                               capstyle="round", joinstyle="round", tags=("wave",))
+                               capstyle="round", joinstyle="round", tags=("wave",),
+                               state=back_state if index_strand == 0 else "normal")
         self.points = values
 
 

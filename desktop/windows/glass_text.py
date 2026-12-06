@@ -108,6 +108,9 @@ def text_image(theme, text, font_spec, ink, wrap=0, justify="left", *, smooth=Fa
                 actual["-slant"] == "italic", wrap, justify, ink, edge, 0 if bare else max(1, theme.px(1)), smooth)
 
 
+SHADOW_ALPHA = .35  # A soft lift on clear glass, never a muddy dark emboss.
+
+
 def shadow_image(image, edge, radius):
     from PIL import Image, ImageFilter
 
@@ -116,7 +119,7 @@ def shadow_image(image, edge, radius):
     mask.paste(image.getchannel("A"), (pad, pad))
     shadow = Image.new("RGBA", mask.size, edge)
     mask = mask.filter(ImageFilter.MaxFilter(2 * radius + 1)).filter(ImageFilter.GaussianBlur(.52 * radius))
-    shadow.putalpha(mask.point(lambda alpha: round(alpha * .90)))
+    shadow.putalpha(mask.point(lambda alpha: round(alpha * SHADOW_ALPHA)))
     shadow.alpha_composite(image, (pad, pad))
     return shadow
 

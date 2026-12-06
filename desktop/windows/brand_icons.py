@@ -5,6 +5,7 @@ bundled here as 128px PNGs. Full-colour brand marks are drawn as is; monochrome 
 only their alpha and are tinted to the theme ink, like the Mac's template rendering. The drawn PIL
 shapes below remain only for the iPhone badge (no licensable artwork) and if an asset is missing.
 """
+import re
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -45,17 +46,30 @@ def resolve_brand(agent="", model=""):
     return ""
 
 
+_OS_WORDS = (
+    ("iphone", ("phone", "iphone", "ios", "ipad", "ipados", "tablet")),
+    ("mac", ("mac", "macs", "macos", "darwin", "osx", "macbook", "imac", "macmini", "macpro", "macstudio")),
+    ("linux", ("linux", "ubuntu", "debian", "arch", "archlinux", "fedora", "server", "vps", "wsl", "nixos")),
+    ("windows", ("win", "windows", "win10", "win11", "win32", "win64", "pc", "laptop", "desktop", "workstation")),
+)
+
+
+def _os_tokens(text):
+    """Whole words of a device name, split on case changes, digits and punctuation, so
+    "MacBook-Air" gives mac + book + air and "DESKTOP-4F2" gives desktop."""
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text or "")
+    words = set(re.findall(r"[a-z]+", spaced.lower()))
+    joined = set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    return words | joined
+
+
 def resolve_os(form="", name="", origin=""):
-    """Map device form/name/origin to 'windows', 'mac', 'linux', or 'iphone'."""
-    text = f"{form or ''} {name or ''} {origin or ''}".lower()
-    if any(tok in text for tok in ("phone", "iphone", "ios", "ipad", "tablet")):
-        return "iphone"
-    if any(tok in text for tok in ("mac", "macos", "darwin", "osx", "macbook", "imac")):
-        return "mac"
-    if any(tok in text for tok in ("linux", "ubuntu", "debian", "arch", "fedora", "server", "vps")):
-        return "linux"
-    if any(tok in text for tok in ("win", "pc", "laptop", "desktop", "workstation")):
-        return "windows"
+    """Map device form/name/origin to 'windows', 'mac', 'linux', or 'iphone' by whole words only:
+    "search" is not arch, "machine" is not mac, and "winston" or "pci" are not Windows."""
+    tokens = _os_tokens(f"{form or ''} {name or ''} {origin or ''}")
+    for kind, words in _OS_WORDS:
+        if tokens.intersection(words):
+            return kind
     return ""
 
 

@@ -76,3 +76,28 @@ def test_resolvers_follow_mac_match_words():
     assert brand_icons.resolve_os("", "", "osx") == "mac"
     assert brand_icons.resolve_os("", "ubuntu-box", "") == "linux"
     assert brand_icons.resolve_os("", "Desk PC", "") == "windows"
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Mac mini", "mac"), ("MacBook-Air", "mac"), ("iMac", "mac"), ("mac-mini", "mac"),
+    ("DESKTOP-4F2", "windows"), ("LAPTOP-AB12", "windows"), ("Windows laptop", "windows"),
+    ("ubuntu-22", "linux"), ("Arch box", "linux"), ("iPhone 15", "iphone"),
+    # Whole words only: no OS hides inside another word.
+    ("search", ""), ("machine", ""), ("winston", ""), ("pci", ""), ("zeneca", ""), ("wolf", ""),
+])
+def test_resolve_os_matches_whole_words_only(name, expected):
+    assert brand_icons.resolve_os("", name, "") == expected
+
+
+def test_os_device_name_falls_back_past_an_unrecognised_hostname():
+    from types import SimpleNamespace
+
+    from desktop.windows.panel import os_device_name
+
+    devices = (SimpleNamespace(id="m1", name="Mac mini", form=""),)
+    model = {"heading_device": "zeneca-host", "speaker_id": "m1", "devices": devices}
+    assert os_device_name(model, "Mac mini") == "Mac mini"
+    model = {"heading_device": "", "speaker_id": "m1",
+             "devices": (SimpleNamespace(id="m1", name="Studio", form="macOS"),)}
+    assert os_device_name(model, "Studio") == "macOS"
+    assert os_device_name({"heading_device": "DESKTOP-1", "speaker_id": "", "devices": ()}, "") == "DESKTOP-1"

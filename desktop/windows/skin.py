@@ -115,11 +115,26 @@ def tokens(skin):
 
 def glass_tokens(ink, surface):
     """Translucent-glass fills drawn as ink over the surface: pill rest/hover/press, inbox cards and
-    the hairline. Opaque colours, so they draw the same over the acrylic and the flat fallback."""
+    the hairline. Opaque colours, so they draw the same over the acrylic and the flat fallback.
+    `soft_rule` is the quieter divider between panel sections."""
     return dict(glass_fill=mix(ink, surface, .07), glass_hover=mix(ink, surface, .13),
                 glass_pressed=mix(ink, surface, .19), glass_line=mix(ink, surface, .14),
                 hairline=mix(ink, surface, .11), card_fill=mix(ink, surface, .045),
-                card_hover=mix(ink, surface, .095))
+                card_hover=mix(ink, surface, .095), soft_rule=mix(ink, surface, .08))
+
+
+def accent_wave(accent, mode, palette):
+    """The wave ribbon in the owner's theme colour: the accent itself for the front strand
+    (deepened on light glass so it still reads), and a soft blend of it into the glass for the
+    trailing strand."""
+    surface = palette.get("surface") or palette.get("bg") or ("#FAF7FD" if mode == "light" else "#1E1828")
+    try:
+        front = accent.upper()
+        if mode == "light":
+            front = mix(front, "#000000", .78)
+        return dict(wave=front, wave_low=mix(front, surface, .45))
+    except (TypeError, ValueError):
+        return {}
 
 
 def skin_palette(skin, mode, palette, *, glass=False):

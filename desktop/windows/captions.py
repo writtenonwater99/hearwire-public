@@ -21,6 +21,9 @@ class _Row:
 # Captions start at the panel's left edge and wrap at its right edge; the inset only clears
 # the soft highlight's feathered rim.
 CAPTION_INSET_DIP = 8
+PLACEHOLDER_KEY = ("placeholder",)
+PLACEHOLDER_TEXT = "Captions appear here"
+PLACEHOLDER_SIZE = 12  # DIP: smaller than the title, in the muted ink.
 _TRANSITION_SECONDS = .18
 _FRAME_MS = 24
 _HISTORY_PIECES = 39  # Keep up to 40 intra-utterance pieces scrollable.
@@ -149,8 +152,8 @@ class Captions:
     def layout(self, width, row_height):
         theme, canvas = self.theme, self.canvas
         if self.current is None:
-            voice_name = getattr(self.tray.controller, "default_voice_name", "Bella") or "Bella"
-            return (_Row((), f"Captions appear here while {voice_name} speaks", False, theme.px(4)),)
+            # A quiet, small placeholder: never a voice name and never louder than the title.
+            return (_Row(PLACEHOLDER_KEY, PLACEHOLDER_TEXT, False, theme.px(4)),)
         rows = []
         first_active = 0
         for piece in (*self.previous, self.current):
@@ -173,6 +176,8 @@ class Captions:
         theme = self.theme
         ink = theme.colors["fg" if row.current else "muted"]
         font = theme.title_font if row.current else theme.body_font
+        if row.key == PLACEHOLDER_KEY:
+            return ink, theme.text_font(PLACEHOLDER_SIZE), None
         fill = None
         if row.current and theme.accent_colors and theme.mode != "contrast":
             fill = caption_ground(theme.colors["card"], glow_swatch(theme.glow_colour))

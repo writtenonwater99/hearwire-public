@@ -210,3 +210,31 @@ def test_unpinned_panel_keeps_switcher_and_pinned_panel_drops_it():
     assert 'getattr(tray, "pinned", False)' in source and "motion=hero_motion(theme)" in source
     heading = inspect.getsource(panel.PlaybackHeading.__init__)
     assert "pack_propagate(False)" in heading and "CONTROL_ROW" in heading and "WAVE_ROW" in heading
+
+
+def test_custom_theme_colour_drives_the_wave_and_default_lime_keeps_lavender():
+    dark = skin.tokens("dark")
+    wave = skin.accent_wave("#F150BA", "dark", dark)
+    assert wave["wave"] == "#F150BA" and wave["wave_low"] == skin.mix("#F150BA", dark["surface"], .45)
+    light = skin.accent_wave("#F150BA", "light", skin.tokens("light"))
+    assert light["wave"] != "#F150BA" and light["wave_low"] != light["wave"]
+    assert dark["wave"] == skin.LAVENDER
+
+
+def test_soft_rule_is_quieter_than_the_hairline():
+    for key in skin.SKIN_ORDER:
+        t = skin.tokens(key)
+        assert t["soft_rule"] not in (t["hairline"], t["surface"])
+
+
+def test_clear_glass_text_shadow_is_soft_not_a_dark_emboss():
+    from PIL import Image
+
+    from desktop.windows.glass_text import SHADOW_ALPHA, shadow_image
+
+    assert SHADOW_ALPHA <= .4
+    glyph = Image.new("RGBA", (6, 6), (255, 255, 255, 0))
+    glyph.putpixel((3, 3), (255, 255, 255, 255))
+    halo = shadow_image(glyph, "#080808", 1)
+    assert max(halo.getpixel((x, y))[3] for x in range(halo.width) for y in range(halo.height)
+               if (x, y) != (4, 4)) <= round(255 * SHADOW_ALPHA)

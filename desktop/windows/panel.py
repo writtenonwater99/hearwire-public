@@ -230,6 +230,21 @@ def recipient_line(model, displayed=None):
     return model.get("target", "")
 
 
+def os_device_name(model, selected=""):
+    """The first device name that maps to a real OS icon: the heading's device, then the selected
+    speaker, then its id and form, so "Mac mini" still shows mac.png when the heading carries an
+    unrecognised hostname."""
+    from .brand_icons import resolve_os
+
+    form = next((getattr(row, "form", "") or "" for row in model.get("devices", ())
+                 if getattr(row, "id", None) == model.get("speaker_id")), "")
+    candidates = (model.get("heading_device") or "", selected or "", model.get("speaker_id") or "", form)
+    for name in candidates:
+        if name and resolve_os(name=name):
+            return name
+    return model.get("heading_device") or selected or ""
+
+
 class PlaybackHeading:
     portrait_dip = 68
     compact_portrait_dip = 74
@@ -281,10 +296,11 @@ class PlaybackHeading:
         if self.compact:
             self.place_face()
         elif self.face is not None:
-            self.face.canvas.pack(side="left", anchor="n", padx=(0, px(6)))
+            # Centred against the title / wave / detail stack, so neither hangs below the other.
+            self.face.canvas.pack(side="left", anchor="w", padx=(0, px(6)))
             self.face.host(self.portrait)
         else:
-            self.portrait.pack(side="left", anchor="n", padx=(0, px(10)))
+            self.portrait.pack(side="left", anchor="w", padx=(0, px(10)))
         text = ttk.Frame(self.surface)
         text.pack(side="left", fill="x", expand=True)
         self.tag = ttk.Frame(text)
@@ -318,10 +334,12 @@ class PlaybackHeading:
 
             # A smooth ribbon in the theme's wave colour, where the bars used to sit.
             # A fixed-height row: speech swells the ribbon inside it, never the layout around it.
-            self.wave = WaveRibbon(text, self.theme.hero_colors, width=px(136), height=px(WAVE_ROW),
+            # It spans the whole text column (its width is only the minimum) and follows it on resize.
+            self.wave = WaveRibbon(text, self.theme.hero_colors, width=px(80), height=px(WAVE_ROW),
                                    line_width=max(2, px(2)), motion=hero_motion(self.theme),
                                    level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
-            self.wave.canvas.pack(anchor="w", pady=(px(4), px(4)))
+            self.wave_pady = (px(4), px(4))
+            self.wave.canvas.pack(fill="x", expand=True, pady=self.wave_pady)
         line = ttk.Frame(text)
         line.pack(fill="x", pady=(px(1), 0))
         if not compact:
@@ -357,11 +375,35 @@ class PlaybackHeading:
             button(self.capture_actions, "Cancel", tray.controller.cancel_talk, "Quiet.TButton").pack(side="right")
             self.escape_hint = caption(self.theme, self.capture_actions, "Esc cancels", ink="muted")
             self.escape_hint.pack(side="right")
-            self.theme.rule(body, pady=(px(12), px(10)))
+            if not getattr(tray, "pinned", False):
+                # Nothing sits below a pinned panel's heading, so it ends without a closing rule.
+                self.theme.rule(body, pady=(px(12), px(10)))
         self.paint_talk(model)
         if self.compact:
             if not self.portrait.instate(["disabled"]):
                 tray.pages.home.preferred_focus = self.portrait
+
+    collapsed = False
+
+    def collapse_idle(self, blank):
+        """Idle and connected has no status or title: fold those two empty lines away and split
+        their height above and below the wave, so the wave and icons sit centred against the
+        portrait with no dead band on top, and the heading keeps exactly the same height."""
+        wave = getattr(self, "wave", None)
+        if wave is None or blank == self.collapsed:
+            return
+        self.collapsed = blank
+        px = self.theme.px
+        top, bottom = self.wave_pady
+        if blank:
+            gap = int(self.tag.cget("height")) + int(self.title_row.cget("height")) + px(2)
+            self.tag.pack_forget()
+            self.title_row.pack_forget()
+            wave.canvas.pack_configure(pady=(top + gap // 2, bottom + gap - gap // 2))
+        else:
+            self.tag.pack(fill="x", before=wave.canvas)
+            self.title_row.pack(fill="x", pady=(px(2), 0), before=wave.canvas)
+            wave.canvas.pack_configure(pady=(top, bottom))
 
     def place_face(self):
         column = self.theme.px((COMPACT_COLUMN_DIP if self.show_portrait else COMPACT_MIC_COLUMN_DIP)[1])
@@ -400,8 +442,7 @@ class PlaybackHeading:
                 self.destination = recipient_line(model)
                 self.fit_recipient(self.recipient.winfo_width())
                 self.capture_actions.pack(fill="x", after=self.surface, pady=(self.theme.px(3), 0))
-                voice_name = model.get("default_voice_name") or DEFAULT_VOICE_NAME
-                self.capture_prompt.configure(text=f"Tap {voice_name} to stop and review" if model["mic"] else "")
+                self.capture_prompt.configure(text="Tap to stop and review" if model["mic"] else "")
                 if model["mic"] and "elapsed" in model:
                     self.tray.update_elapsed(model["elapsed"])
                 if not model["mic"]:
@@ -473,7 +514,8 @@ class PlaybackHeading:
         speaking = (bool(active and not (self.lights and self.lights.releasing)) if displayed else
                     model["playing"] and not model["muted"])
         default = model["default_voice_name"]
-        detail = " · ".join(filter(None, (default, selected)))
+        # The detail row shows the brand and OS icons; never a voice or device name (Mac parity).
+        detail = ""
         self.cancel_cue_timer()
         now = time.monotonic()
         preparing = model["opening"] and not model["mic"]
@@ -493,7 +535,7 @@ class PlaybackHeading:
             title = cue = "Listening" if model["mic"] else "Transcribing…" if model["transcribing"] else "Preparing mic"
             detail = model["capture_label"]
             if model["mic"] and self.compact:
-                detail = "\n".join(filter(None, (f"Tap {default} to stop", detail)))
+                detail = "\n".join(filter(None, ("Tap to stop", detail)))
             elif not self.compact:
                 destination = model.get("capture_target") or model.get("target", "")
                 if detail in (destination, destination.removeprefix("To ")):
@@ -509,34 +551,33 @@ class PlaybackHeading:
         elif displayed:
             status = ("Thinking" if getattr(displayed, "opening", False) else "Now speaking") if speaking else "Last spoken"
             title = plain(displayed.title, 160).strip() or "Voice playback"
-            voice = plain(displayed.voice, 100).strip()
-            names = getattr(self.tray.controller, "voice_names", {})
-            voice = names.get(voice, voice)
             agent = plain(displayed.agent, 48).strip()
             brand_agent = agent
             os_origin = getattr(displayed, "origin", "") or getattr(self.tray.controller, "device", "")
-            agent = {"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity", "gemini": "Gemini"}.get(agent.lower(), agent)
-            detail = " · ".join(filter(None, (agent, voice))) or selected
+            os_name = os_device_name(model, selected)
+            detail = ""
         elif speaking:
             status, title = "Now speaking", model.get("routed_title") or "Voice playback"
             brand_agent = model.get("heading_agent") or ""
             brand_model = model.get("heading_model") or ""
             os_origin = model.get("heading_origin") or model.get("speaker_id") or ""
-            os_name = model.get("heading_device") or selected
-            detail = " · ".join(filter(None, (model["playback_voice_name"], selected)))
+            os_name = os_device_name(model, selected)
         elif not model["connected"]:
             status, title = "Audio output", "Waiting for the hub…"
         else:
-            status, title = "Audio output", "Ready" if selected else "Choose a speaker"
+            status, title = "Audio output", "" if selected else "Choose a speaker"
             brand_agent = model.get("heading_agent") or ""
             brand_model = model.get("heading_model") or ""
             os_origin = model.get("heading_origin") or model.get("speaker_id") or ""
-            os_name = model.get("heading_device") or selected
+            os_name = os_device_name(model, selected)
             if selected and not self.compact:
-                status, title = "Ready", ""
+                # Idle and connected: no status word; the portrait, wave and icons say it.
+                status, title = "", ""
             elif selected and self.compact:
-                status = "Ready"
-                title = model.get("routed_title") or f"{default} speaks on {selected}"
+                status = ""
+                title = model.get("routed_title") or f"Speaking on {selected}"
+        if not self.compact:
+            self.collapse_idle(not status and not title)
         if preparing and waited < PREPARING_AFTER:
             # Most microphones open before this; repaint only if this one has not.
             self.cue_timer = self.surface.after(max(1, round((PREPARING_AFTER - waited) * 1000)),
@@ -830,8 +871,9 @@ def output_controls(tray, body, model, *, compact=False):
     if not compact and getattr(tray, "pinned", False):
         from .hero import Pill
 
+        # A quiet note, not a shouty tag: regular 10 px muted text with gentle spacing.
         pinned_tag = Pill(actions, theme.hero_colors, "PINNED", fill="bg", ink="muted",
-                          font=theme.mono_font(10), pad=(px(4), px(2)), text_hook=glass_hook(theme))
+                          font=theme.text_font(10), pad=(px(6), px(2)), text_hook=glass_hook(theme))
         pinned_tag.canvas.accessible_name = "Pinned: Mute and Skip stay clickable"
         pinned_tag.canvas.grid(row=0, column=2, padx=(px(6), 0))
 

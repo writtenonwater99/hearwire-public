@@ -505,3 +505,57 @@ def test_mix_eq_hands_its_readout_to_a_host_label(tk_host):
     assert shown == ["Music 50%  ·  Cutoff 20 kHz  ·  Speaking"]
     eq.settle()
     assert len(shown) == 1                                         # Unchanged text is not re-sent.
+
+
+@pytest.mark.parametrize("key", ["dark", "light", "clear"])
+def test_idle_wave_is_one_clean_strand_with_no_dark_back_blob(tk_host, key):
+    from desktop.windows.hero import WaveRibbon
+
+    wave = WaveRibbon(tk_host, _palette(key), width=80, height=26, motion=lambda: True)
+    back, front = wave.canvas.find_withtag("wave")
+    assert wave.canvas.itemcget(back, "state") == "hidden" and wave.canvas.itemcget(front, "state") == "normal"
+    wave.set_speaking(True)
+    wave.frame(0, False)
+    back, front = wave.canvas.find_withtag("wave")
+    assert wave.canvas.itemcget(back, "state") == "normal"
+    if key == "clear":
+        # Clear glass never mixes the back strand toward the opaque dark ground.
+        assert wave.canvas.itemcget(back, "fill").upper() == skin.SKINS["clear"].wave_low.upper()
+
+
+def test_wave_ribbon_stretches_to_its_column(tk_host):
+    from desktop.windows.hero import WaveRibbon
+
+    tk_host.deiconify()
+    tk_host.geometry("400x60")
+    wave = WaveRibbon(tk_host, _palette("dark"), width=80, height=26, motion=lambda: False)
+    wave.canvas.pack(fill="x", expand=True)
+    tk_host.update()
+    assert wave.ribbon_w == wave.canvas.winfo_width() > 80
+    coords = wave.canvas.coords(wave.canvas.find_withtag("wave")[-1])
+    assert max(coords[0::2]) > wave.canvas.winfo_width() - 4
+    from types import SimpleNamespace
+
+    wave.resize(SimpleNamespace(width=20))
+    assert wave.ribbon_w == 80                     # Never narrower than its minimum.
+    tk_host.withdraw()
+
+
+def test_panel_copy_never_names_the_voice_and_pinned_note_is_quiet():
+    import inspect
+
+    from desktop.windows import captions, panel
+
+    heading = inspect.getsource(panel.PlaybackHeading)
+    for loud in ('"Ready"', "speaks on", "Tap {", 'playback_voice_name"], selected'):
+        assert loud not in heading
+    assert '"Tap to stop and review"' in heading and '"Tap to stop"' in heading
+    assert captions.PLACEHOLDER_TEXT == "Captions appear here" and captions.PLACEHOLDER_SIZE == 12
+    controls = inspect.getsource(panel.output_controls)
+    assert '"PINNED"' in controls and "theme.text_font(10)" in controls and "mono_font" not in controls
+    # A pinned heading ends without a closing rule; the rule itself is one physical pixel.
+    assert 'if not getattr(tray, "pinned", False):' in heading
+    from pathlib import Path
+
+    theme_source = (Path(captions.__file__).with_name("theme.py")).read_text(encoding="utf-8")
+    assert 'ttk.Frame(parent, height=1, style="Rule.TFrame")' in theme_source
