@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import platform
 import plistlib
 import re
 import xml.etree.ElementTree as ET
@@ -299,8 +300,8 @@ def publish_tap_bundle(source, destination):
             raise
 
 
-def deploy_tap(source, owner):
-    plist, app, link, binary = tap_paths(Path.home(), owner)
+def deploy_tap(source, owner, home=None):
+    plist, app, link, binary = tap_paths(home or Path.home(), owner)
     log = owner / "hearwire-tap.log"
     paths.inspect(log)
     paths.make_directory(link.parent)
@@ -324,9 +325,70 @@ def write_tap_agent(plist, owner, binary):
 
 
 MAC_TAP_SAVED_OFF = "Hearwire Tap stays off because you turned it off. Run `hearwire-tap on` to turn it back on."
+MAC_TAP_RELEASE = {
+    "filename": "HearwireTap-1.0.zip",
+    "url": "https://hearwire.com/downloads/HearwireTap-1.0.zip",
+    "size": 130676,
+    "sha256": "c480cc1f58226c0a705e59c6586c6b5db1c8c7b3cfd7f79d848a0d86c6a8b72e",
+}
 
 
-def mac_tap(home, uninstall=False):
+def _macos_supports_tap():
+    ver = platform.mac_ver()[0]
+    if not ver:
+        return True
+    parts = [int(piece) for piece in ver.split(".")[:2] if piece.isdigit()]
+    return tuple(parts) >= (14, 2) if parts else True
+
+
+def _install_notarized_mac_tap(home):
+    """Download, SHA-256 + Gatekeeper verify, and deploy notarized HearwireTap.app (macOS 14.2+)."""
+    from verified_download import download
+
+    plist, app, link, binary = tap_paths(home, ROOT)
+    already_valid = False
+    if paths.inspect(app, "dir") and (app / "Contents/MacOS/hearwire-tap").is_file():
+        probe = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True)
+        already_valid = probe.returncode == 0
+    try:
+        if already_valid:
+            paths.make_directory(link.parent)
+            if not paths.inspect(link, "link"):
+                link.symlink_to(binary)
+            write_tap_agent(plist, ROOT, binary)
+        else:
+            with tempfile.TemporaryDirectory(prefix="hearwire-tap-dl-") as directory:
+                stage = Path(directory)
+                archive = stage / MAC_TAP_RELEASE["filename"]
+                say("Downloading signed and notarized Hearwire Tap for macOS background muffle...")
+                download(MAC_TAP_RELEASE["url"], archive,
+                         sha256=MAC_TAP_RELEASE["sha256"],
+                         size=MAC_TAP_RELEASE["size"],
+                         max_bytes=MAC_TAP_RELEASE["size"],
+                         timeout=30)
+                subprocess.run(["ditto", "-x", "-k", str(archive), str(stage)], check=True, capture_output=True)
+                staged_app = stage / "HearwireTap.app"
+                if not staged_app.is_dir():
+                    raise ValueError("HearwireTap-1.0.zip did not contain HearwireTap.app")
+                subprocess.run(["codesign", "--verify", "--deep", "--strict", str(staged_app)],
+                               check=True, capture_output=True)
+                subprocess.run(["spctl", "--assess", "--type", "execute", str(staged_app)],
+                               check=True, capture_output=True)
+                deploy_tap(staged_app, ROOT, home=home)
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", f"{domain}/hearwire-tap"], capture_output=True)
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True, capture_output=True)
+        if (ROOT / "tap-stop").exists():
+            say(MAC_TAP_SAVED_OFF)
+        else:
+            say("Allow Hearwire Tap in the one-time System Audio Recording prompt to enable macOS ducking.")
+        return True
+    except (OSError, ValueError, URLError, subprocess.SubprocessError) as exc:
+        say(f"Warning: could not install notarized Hearwire Tap ({exc}). Continuing without background muffle.")
+        return False
+
+
+def mac_tap(home, uninstall=False, *, prefer_notarized=False):
     installed = tap_paths(home, ROOT, uninstall=uninstall)
     if uninstall:
         if installed is not None:
@@ -337,7 +399,11 @@ def mac_tap(home, uninstall=False):
                 shutil.rmtree(app)
             paths.unlink(plist)
         paths.unlink(ROOT / "tap-stop")
-        return
+        return False
+    if prefer_notarized and not os.environ.get("HEARWIRE_TAP_SIGN"):
+        if os.environ.get("HEARWIRE_NO_TAP") == "1" or not _macos_supports_tap():
+            return False
+        return _install_notarized_mac_tap(home)
     try:
         subprocess.run(["xcrun", "--find", "swiftc"], capture_output=True, check=True)
         identity = os.environ.get("HEARWIRE_TAP_SIGN")
@@ -346,15 +412,17 @@ def mac_tap(home, uninstall=False):
                                                  text=True)
             if not any(name in identities for name in ('"Apple Development:', '"Developer ID Application:')):
                 say("Warning: no signing identity for hearwire-tap. Continuing without the effect.")
-                return
+                return False
         if (ROOT / "tap-stop").exists():
             say(MAC_TAP_SAVED_OFF)
         else:
             say("Allow Hearwire Tap in the one-time System Audio Recording prompt to enable macOS ducking.")
         subprocess.run(["bash", str(ROOT / "tools/mac-tap/build.sh"), "install"], check=True,
                        env=dict(os.environ, HEARWIRE_DIR=str(ROOT), HEARWIRE_TAP_PYTHON=PY))
+        return True
     except (OSError, subprocess.SubprocessError) as exc:
         say(f"Warning: could not install hearwire-tap ({exc}). Continuing without the effect.")
+        return False
 
 
 _PS_QUOTES = "'\u2018\u2019\u201a\u201b"
@@ -1472,10 +1540,16 @@ def plan(args, config):
         kind = "Scheduled Task at logon" if WINDOWS else "LaunchAgent" if sys.platform == "darwin" else (
             "systemd user unit or detached process")
         say(f"Services: would install the speaker{' and the hub relay' if hub else ''} as a per-user {kind} (no admin rights).")
-        if sys.platform == "darwin" and config.get("bgfx") is True:
-            say("Would build hearwire-tap and install its LaunchAgent for System Audio Recording.")
-            if (ROOT / "tap-stop").exists():
-                say(MAC_TAP_SAVED_OFF)
+        if sys.platform == "darwin" and config.get("bgfx") is not False and os.environ.get("HEARWIRE_NO_TAP") != "1":
+            if config.get("bgfx") is True and os.environ.get("HEARWIRE_TAP_SIGN"):
+                say("Would build hearwire-tap and install its LaunchAgent for System Audio Recording.")
+                if (ROOT / "tap-stop").exists():
+                    say(MAC_TAP_SAVED_OFF)
+            elif _macos_supports_tap():
+                say("Background muffle: would install signed and notarized Hearwire Tap (macOS 14.2+) "
+                    "and its LaunchAgent for System Audio Recording (HEARWIRE_NO_TAP=1 skips).")
+                if (ROOT / "tap-stop").exists():
+                    say(MAC_TAP_SAVED_OFF)
     if not args.hub_serve and not args.wsl:
         say("Hub: " + (f"{hub}" if hub else "none (standalone)"))
     if hub or args.hub_serve:
@@ -1756,8 +1830,13 @@ def main():
             # runs. Let it inherit the canonical private DACL from .hearwire.
             paths.make_directory(home / ".hearwire/tts-state", mode=0o777)
         services("speaker", "speaker.py", False)
-        if sys.platform == "darwin" and wanted.get("bgfx") is True:
-            mac_tap(home)
+        if sys.platform == "darwin" and wanted.get("bgfx") is not False and os.environ.get("HEARWIRE_NO_TAP") != "1":
+            if wanted.get("bgfx") is True and os.environ.get("HEARWIRE_TAP_SIGN"):
+                mac_tap(home)
+            elif _macos_supports_tap():
+                if mac_tap(home, prefer_notarized=True) and wanted.get("bgfx") is not True:
+                    wanted["bgfx"] = True
+                    save_config(path, config, wanted)
         if WINDOWS and wanted.get("bgfx") is True:
             services("background fx", "bgfx.py", False)
         if wanted.get("hub"):

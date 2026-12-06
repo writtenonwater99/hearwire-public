@@ -275,3 +275,77 @@ def test_built_tap_status_ignores_a_linked_or_fifo_heartbeat(tmp_path):
     os.mkfifo(heartbeat, 0o600)
     fifo = subprocess.run([str(binary), "status", "--json"], env=env, capture_output=True, timeout=10)
     assert json.loads(fifo.stdout)["state"] == "stopped"
+
+
+def test_notarized_mac_tap_download_verify_and_deploy(tmp_path, monkeypatch):
+    import install_user
+    import verified_download
+    from types import SimpleNamespace
+
+    root = tmp_path / "checkout"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    monkeypatch.setattr(install_user, "ROOT", root)
+    monkeypatch.setattr(install_user.platform, "mac_ver", lambda: ("15.2", ("", "", ""), "arm64"))
+    monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+    monkeypatch.delenv("HEARWIRE_TAP_SIGN", raising=False)
+    monkeypatch.delenv("HEARWIRE_NO_TAP", raising=False)
+
+    downloaded = []
+
+    def fake_download(url, dest, *, sha256, size, max_bytes, timeout):
+        downloaded.append((url, sha256, size))
+        dest.write_bytes(b"zip")
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] == "ditto":
+            stage = Path(argv[4])
+            binary = stage / "HearwireTap.app/Contents/MacOS/hearwire-tap"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"tap-bin")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(verified_download, "download", fake_download)
+    monkeypatch.setattr(install_user.subprocess, "run", fake_run)
+
+    assert install_user.mac_tap(home, prefer_notarized=True) is True
+    assert downloaded == [(install_user.MAC_TAP_RELEASE["url"],
+                           install_user.MAC_TAP_RELEASE["sha256"],
+                           install_user.MAC_TAP_RELEASE["size"])]
+    assert any(argv[:2] == ["codesign", "--verify"] for argv in calls)
+    assert any(argv[:2] == ["spctl", "--assess"] for argv in calls)
+    assert any(argv[:2] == ["launchctl", "bootstrap"] for argv in calls)
+    assert (home / "Library/Application Support/Hearwire/HearwireTap.app/Contents/MacOS/hearwire-tap").is_file()
+    assert (home / ".local/bin/hearwire-tap").is_symlink()
+    assert (home / "Library/LaunchAgents/hearwire-tap.plist").is_file()
+
+
+def test_notarized_mac_tap_skips_when_disabled_or_old_macos_or_offline(tmp_path, monkeypatch):
+    import install_user
+    import verified_download
+    from urllib.error import URLError
+
+    root = tmp_path / "checkout"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    monkeypatch.setattr(install_user, "ROOT", root)
+    monkeypatch.delenv("HEARWIRE_TAP_SIGN", raising=False)
+
+    monkeypatch.setenv("HEARWIRE_NO_TAP", "1")
+    assert install_user.mac_tap(home, prefer_notarized=True) is False
+    monkeypatch.delenv("HEARWIRE_NO_TAP", raising=False)
+
+    monkeypatch.setattr(install_user.platform, "mac_ver", lambda: ("14.1", ("", "", ""), "arm64"))
+    assert install_user.mac_tap(home, prefer_notarized=True) is False
+
+    monkeypatch.setattr(install_user.platform, "mac_ver", lambda: ("15.2", ("", "", ""), "arm64"))
+    monkeypatch.setattr(verified_download, "download", lambda *a, **k: (_ for _ in ()).throw(URLError("offline")))
+    said = []
+    monkeypatch.setattr(install_user, "say", said.append)
+    assert install_user.mac_tap(home, prefer_notarized=True) is False
+    assert any("Continuing without background muffle" in line for line in said)
