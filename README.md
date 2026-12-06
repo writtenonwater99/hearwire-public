@@ -26,7 +26,7 @@
   <sub>Frosted Dark, Frosted Light &amp; Clear Glass · Portrait, Text only &amp; Pill strip · Mac, Windows, Linux &amp; iPhone Dynamic Island — <a href="https://hearwire.com/#customize">try it live at hearwire.com</a></sub>
 </p>
 
-Hearwire reads AI coding agents’ replies and permission alerts aloud. It synthesizes speech locally on your CPU and can route it to another machine you control through an optional shared hub.
+The goal of Hearwire is to give all your coding agents one private voice, from plain terminals to apps like Claude Code, Codex, and T3 Code, keeping you updated with the same voice across all your devices. It sits as a layer on top without making you change your setup, whether you use app terminals or regular terminals. Speech is synthesized locally on your CPU and can route to another machine you control through an optional shared hub.
 
 - **Free, with no account.** There is nothing to sign in to.
 - **Local speech.** The voice is synthesized on your own CPU.
