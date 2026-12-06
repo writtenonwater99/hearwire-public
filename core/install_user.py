@@ -341,16 +341,43 @@ def _macos_supports_tap():
     return tuple(parts) >= (14, 2) if parts else True
 
 
+# Only Hearwire's own Developer ID build may be reused in place. An ad-hoc or Apple Development
+# build passes a plain `codesign --verify`, so the reuse check pins the signer as well.
+MAC_TAP_VERSION = "1.0"
+MAC_TAP_REQUIREMENT = (
+    'anchor apple generic and identifier "com.hearwire.tap"'
+    " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+    " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    ' and certificate leaf[subject.OU] = "525J38588C"'
+)
+
+
+def _verify_notarized_tap(app):
+    """True only for the notarized Developer ID HearwireTap.app of the pinned version."""
+    try:
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    if not isinstance(info, dict) or str(info.get("CFBundleShortVersionString", "")).strip() != MAC_TAP_VERSION:
+        return False
+    checks = (
+        ["codesign", "--verify", "--deep", "--strict", "--test-requirement", "=" + MAC_TAP_REQUIREMENT, str(app)],
+        ["spctl", "--assess", "--type", "execute", str(app)],
+    )
+    return all(subprocess.run(argv, capture_output=True).returncode == 0 for argv in checks)
+
+
 def _install_notarized_mac_tap(home):
-    """Download, SHA-256 + Gatekeeper verify, and deploy notarized HearwireTap.app (macOS 14.2+)."""
+    """Download, SHA-256 + Gatekeeper verify, and deploy notarized HearwireTap.app (macOS 14.2+).
+
+    Every failure, including a leftover Tap or a plist from a moved checkout, is a warning: the
+    rest of install.sh (hooks, relay) must still run."""
     from verified_download import download
 
-    plist, app, link, binary = tap_paths(home, ROOT)
-    already_valid = False
-    if paths.inspect(app, "dir") and (app / "Contents/MacOS/hearwire-tap").is_file():
-        probe = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True)
-        already_valid = probe.returncode == 0
     try:
+        plist, app, link, binary = tap_paths(home, ROOT)
+        already_valid = (paths.inspect(app, "dir") and binary.is_file()
+                         and _verify_notarized_tap(app))
         if already_valid:
             paths.make_directory(link.parent)
             if not paths.inspect(link, "link"):
@@ -370,14 +397,16 @@ def _install_notarized_mac_tap(home):
                 staged_app = stage / "HearwireTap.app"
                 if not staged_app.is_dir():
                     raise ValueError("HearwireTap-1.0.zip did not contain HearwireTap.app")
-                subprocess.run(["codesign", "--verify", "--deep", "--strict", str(staged_app)],
+                subprocess.run(["codesign", "--verify", "--deep", "--strict",
+                                "--test-requirement", "=" + MAC_TAP_REQUIREMENT, str(staged_app)],
                                check=True, capture_output=True)
                 subprocess.run(["spctl", "--assess", "--type", "execute", str(staged_app)],
                                check=True, capture_output=True)
                 deploy_tap(staged_app, ROOT, home=home)
         domain = f"gui/{os.getuid()}"
         subprocess.run(["launchctl", "bootout", f"{domain}/hearwire-tap"], capture_output=True)
-        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True, capture_output=True)
+        # bootout can finish asynchronously; retry bootstrap so a reinstall never leaves Tap stopped.
+        bootstrap_launch_agent(plist, domain)
         if (ROOT / "tap-stop").exists():
             say(MAC_TAP_SAVED_OFF)
         else:
@@ -389,6 +418,12 @@ def _install_notarized_mac_tap(home):
 
 
 def mac_tap(home, uninstall=False, *, prefer_notarized=False):
+    if prefer_notarized and not uninstall:
+        # A signing identity in the environment must not turn a notarized request into a local
+        # swiftc build; main() asks for the local build explicitly (bgfx True + HEARWIRE_TAP_SIGN).
+        if os.environ.get("HEARWIRE_NO_TAP") == "1" or not _macos_supports_tap():
+            return False
+        return _install_notarized_mac_tap(home)
     installed = tap_paths(home, ROOT, uninstall=uninstall)
     if uninstall:
         if installed is not None:
@@ -400,10 +435,6 @@ def mac_tap(home, uninstall=False, *, prefer_notarized=False):
             paths.unlink(plist)
         paths.unlink(ROOT / "tap-stop")
         return False
-    if prefer_notarized and not os.environ.get("HEARWIRE_TAP_SIGN"):
-        if os.environ.get("HEARWIRE_NO_TAP") == "1" or not _macos_supports_tap():
-            return False
-        return _install_notarized_mac_tap(home)
     try:
         subprocess.run(["xcrun", "--find", "swiftc"], capture_output=True, check=True)
         identity = os.environ.get("HEARWIRE_TAP_SIGN")

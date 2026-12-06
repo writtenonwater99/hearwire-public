@@ -442,14 +442,14 @@ def test_set_panel_layout_saves_the_flags_and_rebuilds_once():
     host.save_panel_preferences = lambda **changes: events.append(("save", changes))
     assert App.set_panel_layout(host, "portrait") is False and events == []
     assert App.set_panel_layout(host, "text") is True
-    assert events == [("save", {"show_portrait": False, "panel_layout": "text"}), ("refresh",), ("fit",)]
+    assert events == [("save", {"show_portrait": False, "tray_compact": False, "panel_layout": "text"}), ("refresh",), ("fit",)]
     assert host.root.show_portrait is False and host.tray.rendered is None
     events.clear()
     assert App.set_panel_layout(host, "pill") is True
-    assert events == [("save", {"show_portrait": None, "panel_layout": "pill"}), ("compact", True)]
+    assert events == [("save", {"show_portrait": False, "tray_compact": True, "panel_layout": "pill"}), ("compact", True)]
     events.clear()
     assert App.set_panel_layout(host, "portrait") is True
-    assert events == [("save", {"show_portrait": None, "panel_layout": None}), ("compact", False)]
+    assert events == [("save", {"show_portrait": None, "tray_compact": False, "panel_layout": None}), ("compact", False)]
     assert App.set_panel_layout(host, "bogus") is False
 
 

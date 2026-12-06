@@ -546,7 +546,7 @@ class Segmented:
     """The site's segmented control (.hwc-seg) as a sleek rounded pill: a soft track with a hairline,
     the chosen option on an anti-aliased lavender thumb with plum ink. The thumb glides to a new
     choice (cubic ease-out over `skin.SEGMENT_SLIDE`) and a hovered option gets a faint glass fill.
-    Focusable; Left/Right/Home/End move the choice, Space/Return keep it.
+    Focusable; the arrow keys, Home and End move the choice, Space/Return keep it.
 
     `variable` holds an option key ("" selects none). `on_pick(key)` runs on every user pick.
     `motion()` gates the glide (Reduce Motion / Low resource snap)."""
@@ -745,7 +745,7 @@ class IconSegmented:
 
     No words: each option is a supersampled PIL glyph on a soft rounded track, the chosen one on a
     lavender thumb that glides (`skin.SEGMENT_SLIDE`). Each option is its own tiny canvas (a slice of
-    one rendered pill), so each keeps its own hover tooltip. `frame` takes focus; Left/Right/Home/End
+    one rendered pill), so each keeps its own hover tooltip. `frame` takes focus; the arrow keys, Home and End
     move the choice and a click picks. On clear glass each slice is layered as alpha art.
 
     `options` are (key, label, glyph kind); `variable` holds the chosen key."""

@@ -155,6 +155,7 @@ class GlassInk:
         self.shown = set()
         self.pending = False
         self.signature = None
+        self._sig_images = None
         self.bitmap = None
         self.cover = None
         self.closed = False
@@ -254,11 +255,12 @@ class GlassInk:
                 if cover:
                     self.bitmap.paste((0, 0, 0, 0), cover)
                 self.signature = signature
+                self._sig_images = [image for _key, image, *_ in parts]  # keep id()s unique
             if self.layer.paint(self.theme.backdrop.hwnd, self.bitmap, x, y):
                 desired = {key for key, *_ in parts}
         else:
             self.layer.close()
-            self.signature = self.bitmap = None
+            self.signature = self.bitmap = self._sig_images = None
         failed = set()
         for key in desired ^ self.shown:
             if key in self.entries:
@@ -272,7 +274,7 @@ class GlassInk:
             for key in failed:
                 self.entries.pop(key, None)
             desired -= failed
-            self.signature = None
+            self.signature = self._sig_images = None
             self.queue()
         self.shown = desired
 
@@ -282,4 +284,4 @@ class GlassInk:
         self.entries.clear()
         self.bound.clear()
         self.shown.clear()
-        self.signature = self.bitmap = None
+        self.signature = self.bitmap = self._sig_images = None

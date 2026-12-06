@@ -186,6 +186,16 @@ class Cards:
                 db.execute("UPDATE cards SET state='expired' WHERE state='pending' AND at<=?", (now-ASK_TTL,))
                 yield db
 
+    @contextmanager
+    def snapshot(self, timeout=0.25):
+        """A read-only view for the playback-receipt path: no BEGIN IMMEDIATE, no schema writes.
+
+        Expiry is applied in each query instead of by the sweep that transaction() runs."""
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+            db.row_factory = sqlite3.Row
+            yield db
+
     def prune(self):
         if self.path.exists():
             try:
@@ -212,18 +222,21 @@ class Cards:
                 db.execute("DELETE FROM cooperative_sessions WHERE origin=? AND thread=?", (origin, thread))
         return {"ok": True}
 
-    def sessions(self, native):
+    def sessions(self, native, *, readonly=False):
         if not self.path.exists():
             return native
         seen = {(s["origin"], s["thread"]) for s in native}
-        with self.transaction() as db:
+        now = time.time()
+        with (self.snapshot() if readonly else self.transaction()) as db:
             return native + [dict(row, mcp=True) for row in db.execute(
-                """SELECT s.*, p.until AS photo_until, p.batch AS photo_batch,
+                """SELECT s.*, CASE WHEN p.until>? THEN p.until END AS photo_until,
+                          CASE WHEN p.until>? THEN p.batch END AS photo_batch,
                           c.thread IS NOT NULL AS conversation, m.thread IS NOT NULL AS managed, m.until AS managed_until,
                           m.claim IS NOT NULL AS managed_claimed
                    FROM sessions s LEFT JOIN photo_receivers p ON s.origin=p.origin AND s.thread=p.thread
                    LEFT JOIN cooperative_sessions c ON s.origin=c.origin AND s.thread=c.thread
-                   LEFT JOIN managed_sessions m ON s.origin=m.origin AND s.thread=m.thread ORDER BY s.at DESC""")
+                   LEFT JOIN managed_sessions m ON s.origin=m.origin AND s.thread=m.thread
+                   WHERE s.at>? ORDER BY s.at DESC""", (now, now, now - DAY))
                              if (row["origin"], row["thread"]) not in seen]
 
     @staticmethod
@@ -303,7 +316,17 @@ class Cards:
     def changed(self, origin, thread, cid):
         self.emit("thread.changed", dict(origin=origin, thread=thread, id=cid))
 
-    def lookup(self, cid, origin=None, *, authority=None):
+    def lookup(self, cid, origin=None, *, authority=None, readonly=False):
+        if readonly:
+            # Playback receipts only read the ask; expiry matches transaction()'s sweep.
+            require(self.path.exists(), 404, "unknown_card")
+            now = time.time()
+            with self.snapshot() as db:
+                row = dict(self.row(db, cid, origin))
+            require(row["at"] > now - DAY, 404, "unknown_card")
+            if row["state"] == "pending" and row["at"] <= now - ASK_TTL:
+                row["state"] = "expired"
+            return row
         with self.transaction() as db:
             row = self.row(db, cid, origin)
             check_thread(db, authority, row["origin"], row["thread"])
@@ -554,7 +577,7 @@ def note_playback(hub, card_id, origin, thread, device):
         return
     at = None
     try:
-        row = cards.lookup(ident(card_id), origin)
+        row = cards.lookup(ident(card_id), origin, readonly=True)
         if row["thread"] == thread and row["state"] == "pending":
             at = row["at"]
     except CardError:

@@ -1,6 +1,6 @@
 """Brand and OS badges for Home, Compact Strip, and Thread Cards.
 
-The artwork is the same set the Mac and iOS apps ship (hearwire-mac Assets.xcassets Brand*/Device*),
+The artwork is the same set the Mac and iOS apps ship (the macOS app's Brand*/Device* asset catalog),
 bundled here as 128px PNGs. Full-colour brand marks are drawn as is; monochrome (template) marks keep
 only their alpha and are tinted to the theme ink, like the Mac's template rendering. The drawn PIL
 shapes below remain only for the iPhone badge (no licensable artwork) and if an asset is missing.
@@ -49,7 +49,7 @@ def resolve_brand(agent="", model=""):
 _OS_WORDS = (
     ("iphone", ("phone", "iphone", "ios", "ipad", "ipados", "tablet")),
     ("mac", ("mac", "macs", "macos", "darwin", "osx", "macbook", "imac", "macmini", "macpro", "macstudio")),
-    ("linux", ("linux", "ubuntu", "debian", "arch", "archlinux", "fedora", "server", "vps", "wsl", "nixos")),
+    ("linux", ("linux", "ubuntu", "debian", "arch", "archlinux", "fedora", "vps", "wsl", "nixos")),
     ("windows", ("win", "windows", "win10", "win11", "win32", "win64", "pc", "laptop", "desktop", "workstation")),
 )
 
@@ -70,7 +70,8 @@ def resolve_os(form="", name="", origin=""):
     for kind, words in _OS_WORDS:
         if tokens.intersection(words):
             return kind
-    return ""
+    # A bare "server" is generic ("Windows Server 2022" matched windows above), so it falls back to linux.
+    return "linux" if "server" in tokens else ""
 
 
 def _hex_rgb(value: str) -> tuple[int, int, int]:

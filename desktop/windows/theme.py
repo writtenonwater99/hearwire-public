@@ -618,7 +618,7 @@ class Theme:
                     font=self.text_font(12, strong=True), padding=(self.px(6), 0))
         s.map("OutputAction.TCheckbutton", background=[("disabled", p["bg"]), ("active", p["bg"])],
               foreground=[("disabled", p["disabled_ink"]),
-                          ("selected", p["fg"] if is_glass(self.mode, p) else p["recording_ink"])])
+                          ("selected", p["fg"] if glass_pills else p["recording_ink"])])
         footer = "GroupFooter.surface"
         radius = self.px(9)
         edge = self.px(1)

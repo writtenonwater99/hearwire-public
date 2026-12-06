@@ -497,6 +497,15 @@ def _run_psf_installer(args: list[str], say) -> bool:
     return True
 
 
+def _startup_opted_out(tray_config) -> bool:
+    """True when the saved tray settings explicitly turned login startup off."""
+    try:
+        saved = json.loads(Path(tray_config).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(saved, dict) and saved.get("start_with_windows") is False
+
+
 def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=say_default) -> bool:
     """Provision the PSF-signed Python runtime, locked tray dependencies, Start Menu shortcut, and tray config."""
     if sys.platform != "win32":
@@ -648,7 +657,7 @@ def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=sa
         "$rk = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'\n"
         "if (-not (Test-Path -LiteralPath $rk)) { New-Item -Path $rk -Force | Out-Null }\n"
         "$cur = (Get-ItemProperty -LiteralPath $rk -Name 'Hearwire Tray' -ErrorAction SilentlyContinue).'Hearwire Tray'\n"
-        "if (-not $cur -or $cur.IndexOf($env:HW_LAUNCH, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $cur.IndexOf('Hearwire', [StringComparison]::OrdinalIgnoreCase) -ge 0) {\n"
+        "if (-not $env:HW_NO_STARTUP -and (-not $cur -or $cur.IndexOf($env:HW_LAUNCH, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $cur.IndexOf('Hearwire', [StringComparison]::OrdinalIgnoreCase) -ge 0)) {\n"
         "  Set-ItemProperty -LiteralPath $rk -Name 'Hearwire Tray' -Value $env:HW_RUNCMD\n"
         "}\n"
     )
@@ -664,6 +673,7 @@ def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=sa
             HW_WD=str(checkout),
             HW_ICO=str(install_dir / "Hearwire.ico"),
             HW_RUNCMD=run_command,
+            HW_NO_STARTUP="1" if _startup_opted_out(tray_config) else "",
         ),
         check=True,
         timeout=30,

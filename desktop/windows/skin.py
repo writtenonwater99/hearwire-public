@@ -1,7 +1,7 @@
 """The panel's three glass themes and three layouts, matched to hearwire.com's "Make it yours".
 
 Tk-free and Windows-free, so every token, default and curve here is checked on any host.
-Colours and timings come from hearwire-site customize.css / customize.js:
+Colours and timings come from the website's customize stylesheet and script:
 
 * Frosted dark  (default 70 %): plum-charcoal glass rgb(30 24 40), lavender + lime accents.
 * Frosted light (default 78 %): lavender-white glass rgb(250 247 253), deep plum ink.
@@ -331,7 +331,7 @@ def lowpass_curve(level, cutoff, width, height, *, top=8, travel=30, floor=64, v
     y = top + (1 - level) * travel
     if cutoff > .97:
         return [(0, y * sy), (view[0] * sx, y * sy)]
-    x = cutoff * view[0]
+    x = min(max(cutoff * view[0], 14), view[0] - 36)  # the whole roll-off stays inside the plot
     points = [(0, y), (x - 14, y)]
     # Cubic Bézier (x-14, y) -> control (x, y), (x+10, floor-4) -> (x+36, floor), sampled.
     p0, p1, p2, p3 = (x - 14, y), (x, y), (x + 10, floor - 4), (x + 36, floor)

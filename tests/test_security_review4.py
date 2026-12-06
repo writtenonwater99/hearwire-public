@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path
-import queue
 import signal
 import socket
 import threading
@@ -465,8 +464,8 @@ def test_sr4_06_voice_slot_not_starved_by_unassigned_device_and_expired_take_not
 def test_sr4_07_secret_sse_scoped_to_answer_device_and_display_rejects_visual_phishing(tmp_path):
     _seed_hub(tmp_path)
     service = hub.Hub(tmp_path, "hub")
-    q_phone = queue.Queue()
-    q_desk = queue.Queue()
+    q_phone = hub.Subscriber(False)
+    q_desk = hub.Subscriber(False)
     service.clients[q_phone] = "my-phone"
     service.clients[q_desk] = "my-desk"
 

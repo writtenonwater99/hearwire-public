@@ -22,7 +22,7 @@ UPLOAD = "/v1/utterance?trigger=wake"
 @pytest.fixture
 def phone(api, monkeypatch):
     facts = SimpleNamespace(enabled=True, busy=False, profile=PROFILE, verdict="pass", decoded=0,
-                            phrase=f"Tell Build to {SAFE}", sent=[])
+                            phrase=f"Tell Build to {SAFE}", sent=[], uncertain=False)
     monkeypatch.setattr(phone_wake, "enabled", lambda _: facts.enabled)
     monkeypatch.setattr(wake_remote, "playback_status",
                         lambda *_: dict(speaking=facts.busy, muted=False))
@@ -39,6 +39,8 @@ def phone(api, monkeypatch):
     monkeypatch.setattr(hub, "_decode", decode)
     api.hub.verification = SimpleNamespace(profile_digest=lambda: facts.profile, verify_pcm=verify)
     monkeypatch.setattr(api.hub.stt, "transcribe_pcm", lambda *_: (facts.phrase, "en"))
+    # Wake uploads use the review recognizer so its uncertainty reaches the wake ticket.
+    monkeypatch.setattr(api.hub.stt, "transcribe_for_review", lambda *_: (facts.phrase, "en", facts.uncertain))
     monkeypatch.setattr(api.hub, "live_sessions", lambda: [
         dict(thread=thread, origin=origin, title=title, tmux="%1", at=time.time())
         for thread, origin, title in [("build", "laptop", "Build"), ("elsewhere", "mac", "Other")]])
@@ -113,7 +115,7 @@ def test_targeted_wake_preview_response_vector(phone, monkeypatch, flow):
         "transcript": message, "address": "", "message": message, "verdict": "send", "risky": True,
         "candidates": [candidate], "sessions": [laptop, mac], "echo": f"To {candidate['label']}: {message}",
         "verification": "off", "owner_enrolled": True, "auto_send_voice": True, "language": "en",
-        "tripwire_risky": True, "wake_auto_send": False, "wake_ticket": ticket,
+        "tripwire_risky": True, "wake_auto_send": False, "wake_ticket": ticket, "uncertain": False,
     }
     assert not facts.sent
 
@@ -225,17 +227,35 @@ def test_server_claim_marks_reply_window_and_binds_its_target(phone):
     assert facts.sent[0]["thread"] == "build"
 
 
-def test_unmarked_and_wake_off_keep_the_legacy_protocol(phone):
+def test_unmarked_keeps_the_legacy_protocol_and_wake_off_rejects_wake_markers(phone):
     api, facts = phone
     standard = audio(api, "/v1/utterance").read()
     facts.enabled, facts.busy = False, True
     assert "phone_wake_tickets" not in json.load(api("GET", "/v1/state"))
-    assert audio(api).read() == standard
-    assert audio(api, "/v1/utterance?trigger=anything").read() == standard
-    for fields in ({}, {"trigger": "wake", "wake_ticket": "absent"}):
-        assert api("POST", "/v1/tell",
-                   dict(origin="laptop", thread="build", text=SAFE, confirmed=True, **fields)).status == 200
-    assert len(facts.sent) == 2
+    assert audio(api, "/v1/utterance").read() == standard
+    # Wake markers need a valid wake ticket: with wake off they are refused, never an ordinary Tell or draft.
+    refused(audio(api), "not_enabled", 403)
+    refused(audio(api, "/v1/utterance?trigger=anything"), "not_enabled", 403)
+    for fields in ({"trigger": "wake"}, {"wake_ticket": "absent"}, {"trigger": "wake", "wake_ticket": "absent"}):
+        for path in ("/v1/tell", "/v1/route"):
+            refused(api("POST", path, dict(origin="laptop", thread="build", text=SAFE, confirmed=True, **fields)),
+                    "not_enabled", 403)
+    assert not facts.sent
+    assert api("POST", "/v1/tell", dict(origin="laptop", thread="build", text=SAFE, confirmed=True)).status == 200
+    assert len(facts.sent) == 1
+
+
+def test_uncertain_wake_dictation_cannot_auto_send(phone):
+    api, facts = phone
+    sure = json.load(audio(api))
+    assert sure["uncertain"] is False and sure["wake_auto_send"] is True
+    facts.uncertain = True
+    result = json.load(audio(api))
+    assert result["uncertain"] is True
+    assert result["risky"] is True and result["wake_auto_send"] is False
+    # The ticket carries the uncertainty: an unconfirmed send is refused.
+    refused(api("POST", "/v1/tell", payload(result)), "wake_confirmation_required")
+    assert not facts.sent
 
 
 def test_concurrent_phone_tells_spend_one_ticket(phone):

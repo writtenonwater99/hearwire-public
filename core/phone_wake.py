@@ -36,7 +36,7 @@ def suggest(handler, text, sessions, target, verdict, profile, language, *, unce
         result.update(message=text, verdict="send", candidates=[talkback.card(target)],
                       echo=f"To {talkback.label(target)}: {text}")
     result.update(verification=verdict, owner_enrolled=profile is not None, auto_send_voice=hub.auto_send_voice,
-                  language=language, risky=result["risky"] or review or uncertain or verdict != "pass"
+                  language=language, uncertain=uncertain, risky=result["risky"] or review or uncertain or verdict != "pass"
                   or profile is None or hub.borderline_hold(handler.device)
                   or talkback.risky(result["message"], language))
     result["tripwire_risky"] = result["risky"]

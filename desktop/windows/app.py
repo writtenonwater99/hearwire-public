@@ -1843,8 +1843,10 @@ class App:
                 save_settings(self.config, preferences)
             except OSError as exc:
                 self.failure(exc)
+                return False
             else:
                 self.settings = preferences
+        return True
 
     def start_surface(self, *, quiet=False):
         if not quiet:
@@ -2974,10 +2976,12 @@ class App:
         if self.talk_press is not None:
             return False
         flags = layout_preferences(layout)
-        show, compact = flags["show_portrait"], flags["tray_compact"]
-        portrait_changed = (getattr(self.root, "show_portrait", True) is not False) is not show
-        self.save_panel_preferences(show_portrait=None if show else False,
-                                    panel_layout=None if layout == "portrait" else layout)
+        current = getattr(self.root, "show_portrait", True) is not False
+        show, compact = (current if layout == "pill" else flags["show_portrait"]), flags["tray_compact"]
+        portrait_changed = current is not show
+        if self.save_panel_preferences(show_portrait=None if show else False, tray_compact=compact,
+                                       panel_layout=None if layout == "portrait" else layout) is False:
+            return False        # Keep the live layout in step with what was actually saved.
         self.root.show_portrait = show
         if getattr(self.tray, "compact", False) is not compact and hasattr(self.tray, "set_compact"):
             self.tray.set_compact(compact)     # Saves tray_compact and rebuilds.
@@ -3494,12 +3498,16 @@ class App:
         layout_choice = tk.StringVar(master=window, value=self.panel_layout())
         syncing = False
 
+        applied_skin = skin_choice.get()
+
         def pick_skin(key):
-            nonlocal syncing
+            nonlocal syncing, applied_skin
+            reselected, applied_skin = key == applied_skin, key
             syncing = True
             try:
                 appearance.set("Light" if SKINS[key].mode == "light" else "Dark")
-                opacity.set(SKINS[key].opacity)
+                if not reselected:      # Picking the current theme again keeps a custom opacity.
+                    opacity.set(SKINS[key].opacity)
             finally:
                 syncing = False
 
@@ -3936,6 +3944,7 @@ class App:
                 preferences["skin"] = CLASSIC_SKIN
             if preferences.get("panel_layout") == "portrait":
                 preferences.pop("panel_layout", None)  # Absent means Portrait.
+            preferences["tray_compact"] = values["panel_layout"] == "pill"
             if preferences.get("ui_scale", 1.0) == 1.0:
                 preferences.pop("ui_scale", None)
             if preferences["voice_cooldown_seconds"] is None:

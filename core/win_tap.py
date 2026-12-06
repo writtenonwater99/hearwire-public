@@ -70,8 +70,39 @@ S_OK = 0
 SYNCHRONIZE = 0x00100000
 
 # COM objects/thunks from an activation that timed out. Windows may still call `completed()`
-# later, so its handler, vtable and callbacks must outlive the stream (never freed).
+# later, so its handler, vtable and callbacks must outlive the stream until that call has
+# returned; `_prune_orphans()` frees an entry a grace period after its completion arrives.
 _ORPHANS: list = []
+_ORPHANS_LOCK = threading.Lock()
+ORPHAN_GRACE_S = 1.0            # completed() has long since returned through its thunk by then
+
+
+def _release_com(ptr) -> None:
+    if ptr:
+        try:
+            method(ptr, 2, w.ULONG)(ptr)
+        except Exception:
+            pass
+
+
+def _prune_orphans(now: float | None = None) -> int:
+    """Drop timed-out activations whose late `completed()` has arrived and returned.
+
+    Releases the async operation (and any client the constructor never took) before the
+    handler, vtable and callback thunks it may still reference are let go. Pending ones stay."""
+    now = time.monotonic() if now is None else now
+    with _ORPHANS_LOCK:
+        keep, gone = [], []
+        for entry in _ORPHANS:
+            done_at = entry["box"].get("completed_at")
+            (gone if done_at is not None and now - done_at >= ORPHAN_GRACE_S else keep).append(entry)
+        _ORPHANS[:] = keep
+    for entry in gone:
+        client = entry["box"].get("client")
+        _release_com(getattr(client, "value", None))   # raced in just after the timeout: never used
+        entry["box"]["client"] = None
+        _release_com(entry["op"])
+    return len(gone)
 
 
 def supported(config: dict | None = None) -> bool:
@@ -185,8 +216,9 @@ class ProcessLoopbackStream:
         self._kernel32.CloseHandle.argtypes = [w.HANDLE]
         self._kernel32.CloseHandle.restype = w.BOOL
 
+        _prune_orphans()
         done = threading.Event()
-        box = {"hr": -1, "client": c.c_void_p(), "abandoned": False}
+        box = {"hr": -1, "client": c.c_void_p(), "abandoned": False, "completed_at": None}
 
         def qi(this, riid, ppv):
             if not ppv:
@@ -218,6 +250,7 @@ class ProcessLoopbackStream:
                     box["hr"] = hr_act.value
                     box["client"] = unk
             finally:
+                box["completed_at"] = time.monotonic()
                 done.set()
             return S_OK
 
@@ -264,8 +297,10 @@ class ProcessLoopbackStream:
             # A late completed() may still arrive on an MTA thread: let it release the client
             # itself, and keep the operation, handler and thunks alive so it never touches freed memory.
             box["abandoned"] = True
-            _ORPHANS.append((self.op, self._handler, self._vtbl, self._qi_cb, self._add_cb,
-                             self._rel_cb, self._done_cb, self._params, self._prop, box, done))
+            with _ORPHANS_LOCK:
+                _ORPHANS.append(dict(op=self.op, box=box, done=done, pinned=(
+                    self._handler, self._vtbl, self._qi_cb, self._add_cb, self._rel_cb,
+                    self._done_cb, self._params, self._prop)))
             self.op = None  # owned by _ORPHANS now; close() must not Release it
         if not completed_in_time or box["hr"] < 0 or not box["client"].value:
             self.close()
@@ -527,6 +562,22 @@ class _TreeState:
         return out
 
 
+class _WorkerState:
+    """Stop/cancel state owned by ONE worker, so a late old worker never reads a new one's flags.
+
+    `released` is set (under `WinTapMuffler._lock`) once `stop_before_restore()` has handed the
+    sessions back to `Ducker.release()`: from then on the worker must never lower a volume."""
+
+    def __init__(self, done: bool = False):
+        self.stop = threading.Event()
+        self.fade_out = threading.Event()
+        self.abandon = threading.Event()
+        self.done = threading.Event()
+        if done:
+            self.done.set()
+        self.released = False
+
+
 class WinTapMuffler:
     """On-demand driverless background muffle owned by `speaker.py` on Windows."""
 
@@ -534,11 +585,7 @@ class WinTapMuffler:
         self.root = Path(root)
         self.log = log_fn
         self._lock = threading.Lock()
-        self._stop_ev = threading.Event()
-        self._fade_out_ev = threading.Event()
-        self._abandon_ev = threading.Event()
-        self._done_ev = threading.Event()
-        self._done_ev.set()
+        self._state = _WorkerState(done=True)
         self._thread: threading.Thread | None = None
         self._watchdog: subprocess.Popen | None = None
         self._uncapturable_apps: set[str] = set()
@@ -571,10 +618,33 @@ class WinTapMuffler:
             except Exception:
                 pass
 
+    # The current worker's events (kept as attributes for callers and tests that read them)
+    @property
+    def _stop_ev(self) -> threading.Event:
+        return self._state.stop
+
+    @property
+    def _fade_out_ev(self) -> threading.Event:
+        return self._state.fade_out
+
+    @property
+    def _abandon_ev(self) -> threading.Event:
+        return self._state.abandon
+
+    @property
+    def _done_ev(self) -> threading.Event:
+        return self._state.done
+
     @property
     def active(self) -> bool:
         t = self._thread
         return t is not None and t.is_alive()
+
+    def _forget_finished_thread(self) -> None:
+        """Drop the worker reference only once it can no longer touch a session volume."""
+        t = self._thread
+        if t is None or not t.is_alive() or self._state.done.is_set():
+            self._thread = None
 
     def start(self, ducker, mix: sound_mix.Mix, config: dict, out_device: int | None = None) -> bool:
         """Start muffled loopback for sessions already held by `ducker` if `mix.muffle > 0`."""
@@ -585,15 +655,18 @@ class WinTapMuffler:
         if not getattr(ducker, "held", None):
             return False
         with self._lock:
-            if self.active:
+            state = self._state
+            if self.active and not state.done.is_set():
+                if state.stop.is_set() or state.fade_out.is_set():
+                    # An old worker is still winding down: a second one would race it on the
+                    # same sessions, so this reply stays on plain duck.
+                    self.log("win_tap: previous worker still stopping; staying on plain duck")
+                    return False
                 return True
-            self._stop_ev.clear()
-            self._fade_out_ev.clear()
-            self._abandon_ev.clear()
-            self._done_ev.clear()
+            state = self._state = _WorkerState()
             self._thread = threading.Thread(
                 target=self._run_worker,
-                args=(ducker, mix, dict(config), out_device),
+                args=(state, ducker, mix, dict(config), out_device),
                 name="Hearwire win-tap",
                 daemon=True,
             )
@@ -603,13 +676,20 @@ class WinTapMuffler:
     def stop_before_restore(self, timeout_s: float = 0.35) -> None:
         """Smoothly fade out the muffled copy and close streams BEFORE `Ducker.release()` restores volumes."""
         t = self._thread
+        state = self._state
         if t is None or not t.is_alive():
+            self._thread = None
             return
-        self._fade_out_ev.set()
-        if not self._done_ev.wait(timeout=timeout_s):
-            self._stop_ev.set()
-            self._done_ev.wait(timeout=0.25)
-        self._thread = None
+        with self._lock:
+            state.fade_out.set()
+        finished = state.done.wait(timeout=timeout_s)
+        with self._lock:
+            # From here on the worker must never touch a volume: release() owns the sessions.
+            state.stop.set()
+            state.released = True
+        if not finished and not state.done.wait(timeout=0.25):
+            self.log("win_tap: worker still stopping after release; it will not touch volumes")
+        self._forget_finished_thread()
 
     def abandon(self, ducker, timeout_s: float = 1.0) -> None:
         """Stop the worker NOW while the duck stays held (e.g. before PortAudio re-initialises).
@@ -618,14 +698,16 @@ class WinTapMuffler:
         before closing its streams; if it does not finish in time, do that here instead so
         speech never continues over a silenced background."""
         t = self._thread
+        state = self._state
         if t is None or not t.is_alive():
             self._thread = None
             return
-        self._abandon_ev.set()
-        self._stop_ev.set()
-        if not self._done_ev.wait(timeout=timeout_s):
+        with self._lock:
+            state.abandon.set()
+            state.stop.set()
+        if not state.done.wait(timeout=timeout_s):
             self.log("win_tap: worker did not stop in time; restoring plain duck from the caller")
-        self._thread = None
+        self._forget_finished_thread()
         self._restore_plain_from_ducker(ducker)
 
     def _restore_plain_from_ducker(self, ducker) -> None:
@@ -686,7 +768,11 @@ class WinTapMuffler:
             items.append((s, key, app, pid, normal))
         return endpoint_id, items
 
-    def _run_worker(self, ducker, initial_mix: sound_mix.Mix, config: dict, out_device: int | None) -> None:
+    def _stopping(self, state: _WorkerState) -> bool:
+        return state.stop.is_set() or state.fade_out.is_set() or state.released
+
+    def _run_worker(self, state: _WorkerState, ducker, initial_mix: sound_mix.Mix, config: dict,
+                    out_device: int | None) -> None:
         import comtypes
         import numpy as np
         import sounddevice as sd
@@ -694,8 +780,10 @@ class WinTapMuffler:
         from desktop.windows import core_audio
 
         trees: list[_TreeState] = []
+        opened: list[tuple[int, ProcessLoopbackStream, list]] = []
         out_stream = None
         restore_plain = False   # exiting while Bella still speaks: bring sessions back to plain duck
+        muted_applied = False   # some session was stepped down to near-mute by this worker
         normals_dirty = False
         last_persist = time.monotonic()
         comtypes.CoInitialize()
@@ -707,16 +795,20 @@ class WinTapMuffler:
 
             pid_groups = root_pids_for_sessions({pid for _, _, _, pid, _ in targets})
             # Open ProcessLoopbackStream per root PID while sessions are still at Plain Duck
-            opened: list[tuple[int, ProcessLoopbackStream, list]] = []
             for root_pid, member_pids in pid_groups.items():
+                if self._stopping(state):
+                    return
                 member_rows = [(s, key, app, norm) for s, key, app, pid, norm in targets if pid in member_pids]
                 if not member_rows:
                     continue
+                pls = None
                 try:
                     pls = ProcessLoopbackStream(root_pid)
                     pls.start()
                     opened.append((root_pid, pls, member_rows))
                 except Exception as exc:
+                    if pls is not None:
+                        pls.close()   # constructed but IAudioClient.Start failed: free client/event now
                     self.log(f"win_tap: capture unavailable for pid={root_pid} ({exc!r}); staying on plain duck")
 
             if not opened:
@@ -761,15 +853,22 @@ class WinTapMuffler:
             )
             out_stream.start()
 
-            # Step capturable sessions down to normal * NEAR_MUTE and arm settle window
-            now = time.monotonic()
-            for tree in trees:
-                for s, _key, app, normal in tree.sessions:
-                    try:
-                        s.SimpleAudioVolume.SetMasterVolume(max(0.0005, normal * NEAR_MUTE), None)
-                    except Exception as exc:
-                        self.log(f"win_tap: near-mute {app} failed {exc!r}")
-                tree.settle_until = now + SETTLE_S
+            # Step capturable sessions down to normal * NEAR_MUTE and arm settle window. Checked
+            # and applied under the lock: once stop_before_restore() has handed the sessions to
+            # release() (a short reply or Skip while we were still probing), never touch them.
+            with self._lock:
+                if self._stopping(state):
+                    self.log("win_tap: stopped before near-mute; leaving session volumes alone")
+                    return
+                now = time.monotonic()
+                for tree in trees:
+                    for s, _key, app, normal in tree.sessions:
+                        try:
+                            muted_applied = True
+                            s.SimpleAudioVolume.SetMasterVolume(max(0.0005, normal * NEAR_MUTE), None)
+                        except Exception as exc:
+                            self.log(f"win_tap: near-mute {app} failed {exc!r}")
+                    tree.settle_until = now + SETTLE_S
 
             fx_cfg = dict(BGFX_DEFAULTS)
             fx_cfg.update(config)
@@ -793,7 +892,7 @@ class WinTapMuffler:
                 f"level={cur_mix.background_level}% muffle={cur_mix.muffle}%"
             )
 
-            while not self._stop_ev.is_set():
+            while not state.stop.is_set():
                 now = time.monotonic()
 
                 # Drain all capture streams
@@ -803,9 +902,9 @@ class WinTapMuffler:
 
                 # Poll session slider changes & default endpoint changes
                 if now - last_poll >= POLL_SESSIONS_S:
-                    if self._stop_ev.is_set() or self._fade_out_ev.is_set():
+                    if self._stopping(state):
                         # release() is about to restore normal volumes: never adopt a new normal now
-                        if self._stop_ev.is_set():
+                        if state.stop.is_set():
                             break
                         last_poll = now
                     else:
@@ -827,12 +926,17 @@ class WinTapMuffler:
                                     target_v = max(0.0005, normal * NEAR_MUTE)
                                     if cur_v > target_v + 0.015:
                                         # User or app raised volume mid-speech: adopt new normal & re-settle
-                                        normal = cur_v
-                                        if app in ducker.held and key in ducker.held[app]["sessions"]:
-                                            ducker.held[app]["sessions"][key] = normal
-                                            normals_dirty = True
-                                        s.SimpleAudioVolume.SetMasterVolume(max(0.0005, normal * NEAR_MUTE), None)
-                                        tree.reset_buffer(now + SETTLE_S)
+                                        # (under the lock: a stop between check and write must win)
+                                        with self._lock:
+                                            adopt = not self._stopping(state)
+                                            if adopt:
+                                                normal = cur_v
+                                                if app in ducker.held and key in ducker.held[app]["sessions"]:
+                                                    ducker.held[app]["sessions"][key] = normal
+                                                    normals_dirty = True
+                                                s.SimpleAudioVolume.SetMasterVolume(max(0.0005, normal * NEAR_MUTE), None)
+                                        if adopt:
+                                            tree.reset_buffer(now + SETTLE_S)
                                 except Exception:
                                     pass
                                 updated.append((s, key, app, normal))
@@ -846,7 +950,7 @@ class WinTapMuffler:
                 any_ready = any(now >= tree.settle_until for tree in trees)
                 if not any_ready:
                     out_stream.write(zeros_out)
-                    if self._fade_out_ev.is_set():
+                    if state.fade_out.is_set():
                         break
                     continue
 
@@ -865,7 +969,7 @@ class WinTapMuffler:
                 y = fx.process(mixed, True, 1.0)
 
                 # Smooth raised-cosine fade-in / fade-out
-                if self._fade_out_ev.is_set():
+                if state.fade_out.is_set():
                     t0 = fade_out_step / fade_out_blocks
                     t1 = min(1.0, (fade_out_step + 1) / fade_out_blocks)
                     ramp = 0.5 * (1.0 + np.cos(math.pi * np.linspace(t0, t1, BLOCK)))
@@ -881,25 +985,31 @@ class WinTapMuffler:
                 np.clip(y, -0.98, 0.98, out=y)
                 out_stream.write(y.astype(np.float32))
 
-                if self._fade_out_ev.is_set() and fade_out_step >= fade_out_blocks:
+                if state.fade_out.is_set() and fade_out_step >= fade_out_blocks:
                     break
         except Exception as exc:
-            if self._stop_ev.is_set() and not self._abandon_ev.is_set():
+            if state.stop.is_set() and not state.abandon.is_set():
                 # release() is restoring normal volumes right now; plain duck would fight it
                 self.log(f"win_tap: worker exited on error {exc!r} while stopping")
             else:
                 self.log(f"win_tap: worker exited on error {exc!r}; restoring plain duck")
                 restore_plain = True
         finally:
-            if restore_plain or self._abandon_ev.is_set():
-                # Exiting early while Bella is still speaking: bring near-muted sessions up to Plain Duck
-                plain = max(0.0, min(1.0, float(ducker.factor)))
-                for tree in trees:
-                    for s, _key, _app, normal in tree.sessions:
-                        try:
-                            s.SimpleAudioVolume.SetMasterVolume(max(0.0, normal * plain), None)
-                        except Exception:
-                            pass
+            if muted_applied:
+                with self._lock:
+                    if state.released:
+                        # release() already ran (we outlived stop_before_restore): put back any
+                        # session still left near-muted, unless a newer duck holds it again.
+                        self._restore_normal_after_release(ducker, trees)
+                    elif restore_plain or state.abandon.is_set():
+                        # Exiting early while Bella is still speaking: bring near-muted sessions up to Plain Duck
+                        plain = max(0.0, min(1.0, float(ducker.factor)))
+                        for tree in trees:
+                            for s, _key, _app, normal in tree.sessions:
+                                try:
+                                    s.SimpleAudioVolume.SetMasterVolume(max(0.0, normal * plain), None)
+                                except Exception:
+                                    pass
             if normals_dirty:
                 _persist_held(ducker, self.log)
             if out_stream is not None:
@@ -911,13 +1021,31 @@ class WinTapMuffler:
                     out_stream.close()
                 except Exception:
                     pass
-            for tree in trees:
-                tree.stream.close()
+            for _root_pid, pls, _rows in opened:
+                try:
+                    pls.close()
+                except Exception:
+                    pass
+            _prune_orphans()
             try:
                 comtypes.CoUninitialize()
             except Exception:
                 pass
-            self._done_ev.set()
+            state.done.set()
+
+    def _restore_normal_after_release(self, ducker, trees) -> None:
+        held = getattr(ducker, "held", None) or {}
+        for tree in trees:
+            for s, key, app, normal in tree.sessions:
+                if key in (held.get(app) or {}).get("sessions", {}):
+                    continue   # a newer reply ducked this session again: it owns the level now
+                try:
+                    volume = s.SimpleAudioVolume
+                    if float(volume.GetMasterVolume()) <= normal * NEAR_MUTE + 0.01:
+                        volume.SetMasterVolume(max(0.0, min(1.0, float(normal))), None)
+                        self.log(f"win_tap: restored {app} after a late stop")
+                except Exception as exc:
+                    self.log(f"win_tap: late restore {app} failed {exc!r}")
 
 
 LEDGER_PERSIST_S = 1.0
@@ -948,11 +1076,15 @@ def _run_watchdog(parent_pid: int, root_dir: str) -> int:
     kernel32.CloseHandle.restype = w.BOOL
 
     handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
-    if handle:
-        try:
-            kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
-        finally:
-            kernel32.CloseHandle(handle)
+    if not handle:
+        # Cannot watch the speaker (access denied, bad PID): it may well still be running and
+        # holding the duck, so repairing now would yank volumes up mid-reply. The next
+        # speaker start repairs any leftover ledger instead.
+        return 0
+    try:
+        kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+    finally:
+        kernel32.CloseHandle(handle)
 
     ledger = Path(root_dir) / "duck_ledger.json"
     if ledger.is_file():

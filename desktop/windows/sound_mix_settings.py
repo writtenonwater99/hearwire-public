@@ -87,12 +87,13 @@ class SoundMix:
 
         self.eq = MixEQ(body, theme.hero_colors,
                         level=lambda: self.vars["background_level"].get(),
-                        muffle=lambda: self.vars["muffle"].get() if self.filtered and "muffle" in self.vars else 0,
+                        muffle=lambda: self.vars["muffle"].get() if self.filter_live() and "muffle" in self.vars else 0,
                         width=px(300), height=px(72), font=theme.mono_font(10), on_readout=readout,
                         motion=lambda: not getattr(theme, "low_resource", False) and theme.mode != "contrast")
         self.eq.canvas.accessible_name = "Sound mix preview"
         self.eq.canvas.pack(fill="x", pady=(px(8), px(2)))
         self.eq_readout.configure(text=self.eq.readout)
+        self.eq.canvas.accessible_value = self.eq.readout
         self.eq_readout.pack(anchor="w", pady=(0, px(4)))
         if not self.filtered:
             dialog.text("Muffle needs the background filter, which is off on this PC. "

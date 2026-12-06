@@ -256,7 +256,7 @@ if (-not $uninstall) {
     }
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     if ((Test-Path -LiteralPath "core/desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
-        & $py -B -c "import desktop_install, pathlib; desktop_install.ensure_windows_cli_wrappers(pathlib.Path('.'))"
+        & $py -B -c "import sys; sys.path.insert(0, 'core'); import desktop_install, pathlib; desktop_install.ensure_windows_cli_wrappers(pathlib.Path('.'))"
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
     }
 }

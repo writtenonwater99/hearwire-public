@@ -439,10 +439,8 @@ def test_desktop_idempotency_receipts_for_cross_machine_t3_action_and_photo(desk
 
 
 def test_desktop_approval_sse_scoping_and_phone_disable_rotation(approval_desktop_env):
-    import queue
-
     req = approval_desktop_env
-    phone_q, desk_q, unauth_desk_q = queue.Queue(maxsize=8), queue.Queue(maxsize=8), queue.Queue(maxsize=8)
+    phone_q, desk_q, unauth_desk_q = hub.Subscriber(False), hub.Subscriber(False), hub.Subscriber(False)
     req.hub.clients[phone_q] = "phone"
     req.hub.clients[desk_q] = "desk"
     req.hub.control_clients.add(desk_q)

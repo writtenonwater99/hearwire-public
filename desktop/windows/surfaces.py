@@ -27,7 +27,7 @@ def _rgb(colour):
     return tuple(bytes.fromhex(colour[1:7]))
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=64)
 def rounded_rgba(width, height, radius, fill, outline=None, weight=1, scale=SUPERSAMPLE):
     """A width x height RGBA rounded rectangle, supersampled `scale` times then downsampled.
 
@@ -69,7 +69,7 @@ def flatten(image, ground, *, key=None):
     return Image.composite(merged, clear, mask)
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=64)
 def surface(width, height, radius, fill, ground, *, outline=None, weight=1, key=None):
     """The finished, flattened RGBA surface (cached by every input)."""
     return flatten(rounded_rgba(width, height, radius, fill, outline, weight), ground, key=key)
@@ -103,11 +103,24 @@ def canvas_surface(canvas, x1, y1, x2, y2, radius, fill, palette, *, outline=Non
     ground, key = grounds(palette)
     image = surface(width, height, round(radius, 2), fill, ground, outline=outline, weight=weight, key=key)
     cache = canvas.__dict__.setdefault("_surface_photos", {})
+    live = canvas.__dict__.setdefault("_surface_live", {})
     signature = (width, height, round(radius, 2), fill, ground, outline, weight, key)
     tk_image = cache.get(signature)
     if tk_image is None:
         if len(cache) > 48:
-            cache.clear()
+            cache.clear()  # lookup cache only: images already drawn stay referenced in `live`
         tk_image = cache[signature] = photo(canvas, image)
     tags = tuple(tags) + (f"fill:{fill.upper()}",) + ((f"line:{outline.upper()}",) if outline else ())
-    return canvas.create_image(round(x1), round(y1), image=tk_image, anchor="nw", tags=tags)
+    item = canvas.create_image(round(x1), round(y1), image=tk_image, anchor="nw", tags=tags)
+    live[item] = tk_image
+    if len(live) > 512:
+        for stale in [i for i in live if i != item and not _item_exists(canvas, i)]:
+            del live[stale]
+    return item
+
+
+def _item_exists(canvas, item):
+    try:
+        return bool(canvas.find_withtag(item))
+    except Exception:
+        return True

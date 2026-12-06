@@ -160,6 +160,8 @@ def follow(path, stop):
 LANGUAGE_VERIFY_INTERVAL_S = 10
 LANGUAGE_CHANGE_INTERVAL_S = 2
 EVENT_HISTORY_SIZE = 512
+# One reconnecting device must not exhaust the global MAX_STREAMS event-stream slots.
+MAX_DEVICE_STREAMS = 3
 
 
 class Subscriber(queue.Queue):
@@ -208,6 +210,7 @@ class Hub:
         self.recent = deque(maxlen=20)
         self.recent_origins = {}
         self.clients = {}   # subscriber queue -> paired device id
+        self.device_streams = {}  # paired device id -> its SSE subscribers, oldest first
         self.control_clients = set()
         # Keep a previous instance's cursor out of this instance's replay window.
         self.event_sequence = secrets.randbits(52)
@@ -363,7 +366,7 @@ class Hub:
     def command(self, origin, kind, fields, wait=None):
         return store.read(self.root, dict(fields, id=uuid.uuid4().hex, at=time.time(), to=origin), wait=wait, kind=kind)
 
-    def live_sessions(self):
+    def live_sessions(self, *, readonly=False):
         now = time.time()
         base = [s for s in store.sessions(self.root) if now - s.get("at", 0) <= talkback.LIVE_S]
         if isinstance(getattr(self, "inbox", None), Inbox):
@@ -374,7 +377,7 @@ class Hub:
                     seen.add(key)
                     base.append(s)
             base.sort(key=lambda s: -s.get("at", 0))
-        return self.cards.sessions(base)
+        return self.cards.sessions(base, readonly=readonly)
 
     def heard(self, device, result):
         """Audit line for one utterance or typed route: transcript, verdict and target. No audio."""
@@ -623,7 +626,9 @@ class Hub:
             return False
         # The final receipt covers all progressive parts of the playback group.
         self.wake_playback(device, re.sub(r"-p[0-9]+$", "", line), complete=True)
-        target = next((s for s in self.live_sessions() if (s["origin"], s["thread"]) == (origin, thread)), None)
+        # A playback receipt only reads sessions: never take the cards write lock here.
+        target = next((s for s in self.live_sessions(readonly=True)
+                       if (s["origin"], s["thread"]) == (origin, thread)), None)
         if not target:
             return False
         title = talkback.card(target)["name"]
@@ -654,7 +659,11 @@ class Hub:
             if any(d["id"] == device and d["transport"] in store.DESKTOP_TRANSPORTS for d in self.last_devices):
                 offer = self.reply_windows.take_offer(line, device, target=(origin, thread))
                 if offer:
-                    self.complete_playback(device, line, *offer)
+                    try:
+                        self.complete_playback(device, line, *offer)
+                    except sqlite3.OperationalError as exc:
+                        # SQLite contention must never take down serve(); the reply window is just not offered.
+                        self.storage_warning("playback receipt", exc)
 
     @contextmanager
     def subscribe(self, device=None, control_only=False, *, sse=False, resume_from=None):
@@ -662,6 +671,11 @@ class Hub:
         try:
             with self.lock:
                 self.clients[client] = device
+                if sse and device:
+                    streams = self.device_streams.setdefault(device, [])
+                    streams.append(client)
+                    while len(streams) > MAX_DEVICE_STREAMS:
+                        self.evict_stream(streams.pop(0))
                 if control_only:
                     self.control_clients.add(client)
                 elif device:
@@ -683,6 +697,21 @@ class Hub:
             with self.lock:
                 self.clients.pop(client, None)
                 self.control_clients.discard(client)
+                streams = self.device_streams.get(device)
+                if streams is not None:
+                    if client in streams:
+                        streams.remove(client)
+                    if not streams:
+                        self.device_streams.pop(device, None)
+
+    def evict_stream(self, client):
+        """Close a device's oldest SSE stream: its loop exits once it no longer finds itself in clients."""
+        self.clients.pop(client, None)
+        self.control_clients.discard(client)
+        try:
+            client.put_nowait(None)  # Wake the stream now instead of at its next keep-alive.
+        except queue.Full:
+            pass  # A full queue wakes the stream anyway.
 
     def register_local(self, event):
         """Sessions whose hook ran on the main itself (no _origin): register them here."""
@@ -1044,7 +1073,7 @@ class Hub:
                     event = json.loads(raw)
                     if isinstance(event, dict):
                         self.accept(event)
-                except (ValueError, TypeError, OverflowError, OSError) as exc:
+                except (ValueError, TypeError, OverflowError, OSError, sqlite3.OperationalError) as exc:
                     print(f"Skipping event: {exc}", file=sys.stderr)
             try:
                 self.tick()
@@ -1549,6 +1578,9 @@ class Handler(HTTPHandler):
         wake_capture = False
         from wake_remote import TicketError
 
+        if "trigger" in query and not self.phone_wake_enabled():
+            # A wake capture must never degrade into an ordinary draft when wake is off.
+            return self.talkback_error(403, "not_enabled", "Wake is not enabled for this device.")
         if ("trigger" in query or bound) and self.phone_wake_enabled():
             try:
                 if "trigger" in query:
@@ -1597,8 +1629,9 @@ class Handler(HTTPHandler):
         hint = (origin, thread[0]) if bound else (
             tuple(capture[1:3]) if capture else (query.get("hint_origin", [""])[0], query.get("hint_thread", [""])[0]))
         names = speech_input.session_names(sessions, hint)
+        # Wake uploads use the review recognizer too: its uncertainty must reach the wake ticket.
         result = self.transcribe_clip(body, kind, names, lang, wake_capture=wake_capture,
-                                      review=not wake_capture and not capture, timing=timer or False)
+                                      review=not capture, timing=timer or False)
         if result is None:
             return
         transcript, lang, verification, profile, uncertain = result
@@ -1641,7 +1674,7 @@ class Handler(HTTPHandler):
         if wake_capture:
             try:
                 return phone_wake.suggest(self, transcript, sessions, target, verification, profile,
-                                          lang or self.hub.language, uncertain=controls)
+                                          lang or self.hub.language, uncertain=controls or uncertain is True)
             except (TicketError, VerificationUnavailable) as exc:
                 return phone_wake.error(self, exc)
         result = self.skip_or_suggest(transcript, sessions, target, verification != "borderline", hint=hint)
@@ -1700,7 +1733,11 @@ class Handler(HTTPHandler):
                 offer = (self.hub.reply_windows.take_offer(line, self.device)
                          if not self.control_only and self.hub.last_owner == (self.device, False) else None)
                 policy_played = not self.hub.last_owner[1] and self.hub.policy.played(self.device, line, phone=True)
-                reply_completed = offer and self.hub.complete_playback(self.device, line, *offer)
+                try:
+                    reply_completed = offer and self.hub.complete_playback(self.device, line, *offer)
+                except sqlite3.OperationalError as exc:
+                    self.hub.storage_warning("playback receipt", exc)
+                    reply_completed = False
                 if not (policy_played or reply_completed):
                     return self.talkback_error(409, "playback_unavailable", "playback line expired or unavailable")
                 result = {"ok": True}
@@ -2321,7 +2358,10 @@ class Handler(HTTPHandler):
                     if not self.hub.skip(hashlib.sha256(token.encode()).digest()):
                         return t3_controls.error(self, 429, "rate_limited")
                     return self.reply({"ok": True})
-                if ("trigger" in obj or "wake_ticket" in obj) and self.phone_wake_enabled():
+                if "trigger" in obj or "wake_ticket" in obj:
+                    if not self.phone_wake_enabled():
+                        # Wake markers always need a valid wake ticket; never fall through to an ordinary Tell.
+                        return self.talkback_error(403, "not_enabled", "Wake is not enabled for this device.")
                     from wake_remote import TicketError
 
                     try:

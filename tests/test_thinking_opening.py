@@ -2,7 +2,6 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import queue
 import sqlite3
 import struct
 import time
@@ -12,6 +11,7 @@ import numpy as np
 import pytest
 
 import desktop_policy
+import hub
 import hub_store as store
 import inbox_relay
 import inbox_t3
@@ -456,7 +456,7 @@ def test_follow_spoken_origin_routes_phone_opening_with_real_text_and_progress_e
     speech_policy.set_key_updates(rig.root, None)
     rig.service.key_updates.since = rig.now - 1
     # Speaker is desktop "desk", but the user spoke from "phone" which has a live SSE client.
-    phone_q = queue.Queue()
+    phone_q = hub.Subscriber(False)
     rig.service.clients[phone_q] = "phone"
     rig.service.note_reply_route("mac", "a", "phone", now=rig.now)
 

@@ -163,7 +163,7 @@ def test_caption_view_reserves_height_and_drops_text_and_reader_when_unavailable
     reader.close.assert_called_once_with()
     assert view.reader is None and reader.read.call_count == 3
     assert constructor.call_args.kwargs["height"] == 90
-    canvas.pack.assert_called_once_with(fill="x", after=heading, pady=(9, 4))
+    canvas.pack.assert_called_once_with(fill="x", expand=False, anchor="w", padx=0, after=heading, pady=(9, 4))
     assert all("height" not in call.kwargs for call in canvas.configure.call_args_list)
     canvas.pack_forget.assert_not_called()
 
