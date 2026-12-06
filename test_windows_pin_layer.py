@@ -396,9 +396,10 @@ def test_pinned_phase_through_passes_face_clicks_and_active_capture_recovers_inp
     home = tray.pages.home
     face = home.talk_face
     assert layer.through == hwnd and face.winfo_viewable()
-    # Pin-only mode (Mac Build 30 parity): no face hotspot exists while pinned;
-    # ONLY the Pin button has a click-catching hotspot, and face/title/glass pass 100% through.
+    # Resting pinned panel hides Pin completely (zero hotspots); hovering reveals only Pin.
     assert layer.face_widget() is None and layer.face_hotspot is None
+    assert layer.hotspot is None
+    hover(tray, True)
     pin_hot = layer.hotspot
     assert pin_hot and user.IsWindowVisible(pin_hot)
     assert user.GetWindowLongW(hwnd, -20) & (LAYERED | TRANSPARENT) == LAYERED | TRANSPARENT
@@ -505,6 +506,8 @@ def test_pinned_mute_and_skip_take_one_click_without_unpinning(pinned_app, compa
     layer = tray.pin_layer
     hwnd = layer.panel_hwnd()
     assert layer.through == hwnd
+    assert all(not spot.hwnd for spot in layer.actions)
+    hover(tray, True)
     foreground = user.GetForegroundWindow()
     app.output_action = Mock()
     for spot, control in zip(layer.actions, tray.pages.home.pinned_actions):
@@ -519,7 +522,7 @@ def test_pinned_mute_and_skip_take_one_click_without_unpinning(pinned_app, compa
         assert app.output_action.call_count == before + (0 if disabled else 1)
         assert tray.pinned and user.GetForegroundWindow() == foreground
         settle(tray)
-        hover(tray, False)
+        hover(tray, True)
         assert layer.passing
     # Everything else still passes through: the face and the panel's bottom edge.
     home = tray.pages.home
