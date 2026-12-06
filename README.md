@@ -62,10 +62,16 @@ The apps are optional remotes for a Hearwire install. Each one shows what Bella 
     <td align="center" width="25%"><img src="docs/media/terminal.png" height="300" alt="Terminal running an AI coding agent while Hearwire speaks the reply locally"></td>
   </tr>
   <tr>
-    <td align="center" valign="top"><b>iPhone</b><br>Hear replies, read captions and answer approval requests away from your desk.<br><br><a href="https://apps.apple.com/us/app/hearwire/id6839353049"><b>Download on the App Store</b></a><br><sub>Reaches your hub over your own Tailscale network.</sub></td>
-    <td align="center" valign="top"><b>Mac menu bar</b><br>A panel and a small floating strip for the Mac you work on.<br><br><a href="https://hearwire.com/#apps"><b>Download for Mac</b></a><br><sub>Installed automatically by <code>install.sh</code>, or download standalone.</sub></td>
-    <td align="center" valign="top"><b>Windows tray</b><br>A tray panel and a small strip for a Windows PC.<br><br><a href="https://hearwire.com/#apps"><b>Download for Windows</b></a><br><sub>Included in the Windows installer.</sub></td>
-    <td align="center" valign="top"><b>Terminal</b><br>The <code>hearwire</code> command on Windows, macOS and Linux.<br><br><b>Included</b> in the one-prompt install<br><sub>One computer needs nothing extra.</sub></td>
+    <td align="center" valign="top"><b>iPhone</b><br>Hear replies, read captions and answer approval requests away from your desk.</td>
+    <td align="center" valign="top"><b>Mac menu bar</b><br>A panel and a small floating strip for the Mac you work on.</td>
+    <td align="center" valign="top"><b>Windows tray</b><br>A tray panel and a small strip for a Windows PC.</td>
+    <td align="center" valign="top"><b>Terminal</b><br>The <code>hearwire</code> command on Windows, macOS and Linux.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><a href="https://apps.apple.com/us/app/hearwire/id6839353049"><b>App Store</b></a><br><sub>Reaches your hub over your own Tailscale network.</sub></td>
+    <td align="center" valign="top"><a href="https://hearwire.com/#apps"><b>Download for Mac</b></a><br><sub>Installed by <code>install.sh</code>, or download standalone.</sub></td>
+    <td align="center" valign="top"><a href="https://hearwire.com/#apps"><b>Download for Windows</b></a><br><sub>Included in the Windows installer.</sub></td>
+    <td align="center" valign="top"><b>Included in CLI</b><br><sub>Part of the one-prompt install; one computer needs nothing extra.</sub></td>
   </tr>
 </table>
 
