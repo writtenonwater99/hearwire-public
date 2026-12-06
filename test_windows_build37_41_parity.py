@@ -431,3 +431,10 @@ def test_delegated_approval_identities_include_native_thread_and_session():
         {"id": "e", "thread": "t3:normal"},
     ]
     assert threads.needs_you_approvals(requests, {("pc", "leaf")}) == tuple(requests[3:])
+
+
+def test_inline_mic_uses_the_mute_and_skip_glyph_size():
+    label, theme = _Label(), _Theme()
+    face = portrait_player.MicFace(label, theme, False, dict(mic=False, opening=False), inline=True)
+    face.show_still()
+    assert label.configured[-1]["image"][0] == "Talk mic:None:fg:rest"

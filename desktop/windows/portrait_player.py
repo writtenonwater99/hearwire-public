@@ -231,13 +231,15 @@ def mic_face_ink(model):
 class MicFace:
     """Stands in for PortraitPlayer when the portrait is hidden; same interface, no timers."""
 
-    def __init__(self, label, theme, compact, model):
+    def __init__(self, label, theme, compact, model, *, inline=False):
         self.label, self.theme, self.compact, self.model = label, theme, compact, model
+        # Text only: the icon-only Mic beside Mute and Skip uses their glyph size.
+        self.inline = inline
         self.key = None
         label.update_glass_ground = self.sync
 
     def art(self):
-        size = MIC_FACE_DIP[bool(self.compact)]
+        size = None if self.inline else MIC_FACE_DIP[bool(self.compact)]
         ink = mic_face_ink(self.model)
         icon = self.theme.icon
         normal = icon("Talk mic", size=size, ink=ink, gap=0)

@@ -1210,3 +1210,30 @@ def test_theme_images_survive_worker_gc_and_release_on_the_ui_thread(tk_root, mo
         assert failures == [] and capsys.readouterr().err == ""
     finally:
         styles.close()
+
+
+def test_text_only_mode_drops_the_portrait_column_and_puts_a_compact_mic_beside_mute_and_skip():
+    """Build 13 (Mac Build 46 Text only): no left portrait / mic column, so the eyebrow, title and
+    icon row start flush at the 16 px margin; an icon-only Mic joins Mute and Skip on the right."""
+    import inspect
+
+    from desktop.windows import panel
+
+    init = inspect.getsource(panel.PlaybackHeading.__init__)
+    talk = inspect.getsource(panel.PlaybackHeading.build_talk)
+    # Expanded Text only builds no left Talk control; Portrait mode and the compact strip still do.
+    assert "self.inline_mic = not compact and not self.show_portrait" in init
+    assert "if not self.inline_mic:\n            self.build_talk(self.portrait_column)" in init
+    assert "self.portrait.pack(side=\"left\"" not in init
+    # The Mic lands in the Mute/Skip actions row, after Skip (column 1), on their pill style.
+    assert "self.build_talk(self.actions)" in init
+    assert "self.portrait.grid(row=0, column=2" in init
+    assert 'style = "OutputAction.TButton" if self.inline_mic else "Portrait.TButton"' in talk
+    # Same Talk wiring as the portrait face: tap / hold handlers, tooltip and talk_face.
+    assert "tray.controller.invoke_talk" in talk and "tray.controller.bind_tap(self.portrait" in talk
+    assert 'tray.tooltip(self.portrait, "Talk")' in talk and "inline=self.inline_mic" in talk
+    assert "content.talk_face = playback.portrait" in inspect.getsource(panel)
+    # Portrait mode keeps its 60 px circular face on the left.
+    assert panel.PlaybackHeading.portrait_dip == 60
+    assert "PortraitPlayer(self.portrait, self.theme, dip, self.model)" in talk
+

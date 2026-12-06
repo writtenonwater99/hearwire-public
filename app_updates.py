@@ -43,7 +43,7 @@ MAX_BUILD = 2 ** 31 - 1
 # The feed's macos and ios entries are the menu-bar and iPhone apps, which report their own builds;
 # a Python checkout on a Mac has no channel of its own, so it never compares itself with the app.
 VERSION = "0.1.0"
-BUILDS = {"windows": 12, "linux": 1}
+BUILDS = {"windows": 13, "linux": 1}
 
 # States of a finished check. The first four mean the feed was read.
 NEWER, CURRENT, OLDER, UNPUBLISHED = "newer", "current", "older", "unpublished"

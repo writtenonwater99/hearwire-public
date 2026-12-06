@@ -299,14 +299,13 @@ class PlaybackHeading:
 
     def __init__(self, tray, body, model, *, compact=False):
         from tkinter import ttk
-        from .portrait_player import MicFace, PortraitPlayer
 
         self.tray, self.theme, self.model = tray, tray.root.theme, model
         self.frame = self.lights = self.mark = None
         self.captions = None
         self.compact = compact
         self.show_portrait = portrait_shown(tray)
-        self.grip = self.cue_timer = None
+        self.grip = self.cue_timer = self.face = None
         px = self.theme.px
         self.surface = ttk.Frame(body)
         self.surface.pack(fill="x")
@@ -324,34 +323,17 @@ class PlaybackHeading:
             self.portrait_column.pack_propagate(False)
         else:
             self.portrait_column = self.surface
-        self.portrait = button(self.portrait_column, "Talk", tray.controller.invoke_talk, "Portrait.TButton")
-        self.portrait.configure(compound="image", takefocus=True,
-                                padding=(px(2), 0) if self.show_portrait else (px(6), px(6)))
-        if not compact or not self.show_portrait:
-            self.portrait.configure(cursor="hand2")
-        self.portrait.portrait_hidden = not self.show_portrait
-        self.portrait.focus_key = "compact-talk" if compact else "expanded-talk"
-        self.portrait.talk_control = self.portrait
-        tray.controller.bind_tap(self.portrait, on_disabled=tray.controller.portrait_unavailable)
-        tray.talk_button, tray.paint_talk = self.portrait, self.paint_talk
-        if self.show_portrait:
-            dip = self.compact_portrait_dip if self.compact else self.portrait_dip
-            self.portrait_player = PortraitPlayer(self.portrait, self.theme, dip, model)
-        else:
-            # A clean compact microphone takes the face's place; it is still the Talk button.
-            self.portrait_player = MicFace(self.portrait, self.theme, self.compact, model)
-            tray.tooltip(self.portrait, "Talk")
-        self.portrait_player.show_still()
-        # Portrait layout: a clean circular face, with no ring or name badge around it.
-        self.face = hero_face(self, compact=self.compact) if self.show_portrait else None
+        # Text only (Mac Build 46): no left column at all. The eyebrow, title and icon row start
+        # flush at the 16 px margin, and a compact icon-only Mic sits beside Mute and Skip.
+        self.inline_mic = not compact and not self.show_portrait
+        if not self.inline_mic:
+            self.build_talk(self.portrait_column)
         if self.compact:
             self.place_face()
         elif self.face is not None:
             # Centred against the eyebrow / title / icon stack beside it (Mac Build 46 hero).
             self.face.canvas.pack(side="left", anchor="w", padx=(0, px(10)))
             self.face.host(self.portrait)
-        else:
-            self.portrait.pack(side="left", anchor="w", padx=(0, px(10)))
         text = ttk.Frame(self.surface)
         text.pack(side="left", fill="x", expand=True)
         self.tag = ttk.Frame(text)
@@ -389,6 +371,10 @@ class PlaybackHeading:
         self.control_row = line
         self.actions = ttk.Frame(line)
         self.actions.pack(side="right")
+        if self.inline_mic:
+            self.build_talk(self.actions)
+            # Last in the row, after Mute (column 0) and Skip (column 1), on the same pill size.
+            self.portrait.grid(row=0, column=2, sticky="ew", padx=(px(6), 0))
         self.detail_row = ttk.Frame(line)
         self.detail_row.pack(side="left", fill="x", expand=True)
         self.brand_badge = caption(self.theme, self.detail_row)
@@ -438,6 +424,41 @@ class PlaybackHeading:
         if self.compact:
             if not self.portrait.instate(["disabled"]):
                 tray.pages.home.preferred_focus = self.portrait
+
+    def build_talk(self, parent):
+        """The Talk control: the portrait face, or (portrait hidden) one clean microphone. Either
+        way it is the same tap-to-talk / hold-to-talk button and the panel's talk face."""
+        from .portrait_player import MicFace, PortraitPlayer
+
+        tray, px, compact = self.tray, self.theme.px, self.compact
+        style = "OutputAction.TButton" if self.inline_mic else "Portrait.TButton"
+        self.portrait = button(parent, "Talk", tray.controller.invoke_talk, style)
+        if self.inline_mic:
+            padding = None
+        else:
+            padding = (px(2), 0) if self.show_portrait else (px(6), px(6))
+        self.portrait.configure(compound="image", takefocus=True)
+        if padding is not None:
+            self.portrait.configure(padding=padding)
+        if not compact or not self.show_portrait:
+            self.portrait.configure(cursor="hand2")
+        self.portrait.portrait_hidden = not self.show_portrait
+        self.portrait.inline_mic = self.inline_mic
+        self.portrait.focus_key = "compact-talk" if compact else "expanded-talk"
+        self.portrait.talk_control = self.portrait
+        tray.controller.bind_tap(self.portrait, on_disabled=tray.controller.portrait_unavailable)
+        tray.talk_button, tray.paint_talk = self.portrait, self.paint_talk
+        if self.show_portrait:
+            dip = self.compact_portrait_dip if compact else self.portrait_dip
+            self.portrait_player = PortraitPlayer(self.portrait, self.theme, dip, self.model)
+        else:
+            # A clean microphone takes the face's place; it is still the Talk button.
+            self.portrait_player = MicFace(self.portrait, self.theme, compact, self.model,
+                                           inline=self.inline_mic)
+            tray.tooltip(self.portrait, "Talk")
+        self.portrait_player.show_still()
+        # Portrait layout: a clean circular face, with no ring or name badge around it.
+        self.face = hero_face(self, compact=compact) if self.show_portrait else None
 
     collapsed = False
 
