@@ -89,10 +89,13 @@ def test_hero_accents_follow_windows_when_unchosen_and_map_to_system_colours_in_
     assert hc["seg_fill"] == "#00FFFF" and hc["seg_ink"] == "#000000"
 
 
-def test_saved_theme_follows_appearance_until_one_is_chosen():
-    assert skin.saved_skin({}) is None
+def test_fresh_installs_open_in_frosted_dark_and_classic_is_an_explicit_choice():
+    assert skin.DEFAULT_SKIN == "dark" and skin.SKINS[skin.DEFAULT_SKIN].surface == "#1E1828"
+    assert skin.saved_skin({}) == "dark"                                  # Out of the box: Frosted dark.
+    assert skin.saved_skin({"appearance": "system"}) == "dark"
     assert skin.saved_skin({"appearance": "light"}) == "light"
     assert skin.saved_skin({"appearance": "dark", "skin": "clear"}) == "clear"
+    assert skin.saved_skin({"skin": skin.CLASSIC_SKIN, "appearance": "light"}) is None   # Classic, kept.
     assert skin.saved_skin({"skin": "neon"}) is None
     assert skin.resolve_skin(None, "light") == "light" and skin.resolve_skin("clear", "contrast") is None
     assert skin.skin_mode("clear") == "dark" and skin.skin_mode(None) is None
@@ -251,8 +254,11 @@ def _palette(key="dark"):
 
 
 def _fills(canvas):
-    return {canvas.itemcget(item, "fill").upper() for item in canvas.find_all()
-            if canvas.type(item) in ("polygon", "rectangle", "line", "text")}
+    """Every ink on a canvas: item fills plus the tone of each anti-aliased surface image."""
+    fills = {canvas.itemcget(item, "fill").upper() for item in canvas.find_all()
+             if canvas.type(item) in ("polygon", "rectangle", "line", "text")}
+    return fills | {tag[5:].upper() for item in canvas.find_all() for tag in canvas.gettags(item)
+                    if tag.startswith("fill:")}
 
 
 @pytest.mark.parametrize("voice", ["Bella", "Diana"])
@@ -287,16 +293,33 @@ def test_wave_ribbon_draws_smooth_strands_in_the_theme_colour(tk_host, key, ink)
     lines = wave.canvas.find_withtag("wave")
     assert [wave.canvas.type(item) for item in lines] == ["line", "line"]
     assert all(wave.canvas.itemcget(item, "smooth") in ("1", "true", "bezier") for item in lines)
-    assert wave.canvas.itemcget(lines[-1], "fill").upper() == ink           # Front strand: the theme's wave.
+    from desktop.windows.surfaces import grounds
+
+    ground = grounds(palette)[0]
+    # At rest the front strand is the theme's wave at a soft idle opacity.
+    resting = skin.mix(ink, ground, skin.RIBBON_IDLE_OPACITY)
+    assert wave.canvas.itemcget(lines[-1], "fill").upper() == resting
     assert not [item for item in wave.canvas.find_all() if wave.canvas.type(item) in ("rectangle", "polygon")]
-    assert wave.amplitude == skin.RIBBON_IDLE
+    assert wave.amplitude == skin.RIBBON_IDLE and wave.presence == 0
     wave.set_speaking(True)
-    shapes = set()
-    for t in range(8):
+    shapes, amplitudes = set(), []
+    for t in range(12):
         wave.last = None if t == 0 else wave.last - .04
         wave.frame(t / 7, True)
         shapes.add(tuple(wave.points))
+        amplitudes.append(wave.amplitude)
+    # A ~400 ms cubic ease-out: it swells steadily, never overshoots, and lands at full ink.
     assert len(shapes) > 4 and wave.amplitude > skin.RIBBON_IDLE
+    assert amplitudes == sorted(amplitudes) and amplitudes[0] == skin.RIBBON_IDLE
+    assert wave.presence > .99 and wave.canvas.itemcget(wave.canvas.find_withtag("wave")[-1], "fill").upper() == ink
+    wave.set_speaking(False)                                                # Settles out the same way.
+    settling = []
+    for t in range(12):
+        wave.last = None if t == 0 else wave.last - .04
+        wave.frame(t / 7, True)
+        settling.append(wave.presence)
+    assert settling == sorted(settling, reverse=True) and settling[-1] < .01 and not wave.wants_motion()
+    wave.set_speaking(True)
     wave.frame(0, False)                                                    # Reduce Motion: one still curve.
     assert wave.amplitude == skin.RIBBON_STILL
     assert wave.points == skin.wave_ribbon(0, wave.samples, amplitude=skin.RIBBON_STILL)

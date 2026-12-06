@@ -153,12 +153,13 @@ def test_compact_home_restore_and_dialog_geometry(compact_app):
     full_size = settle(tray)
     hover_strip(tray, False)
     idle_buttons = visible_buttons(home)
-    # Pinned phase-through mode keeps Unpin panel on the far right plus Mute and Skip (Mac Build 37
-    # parity), and hides every other action.
-    assert {"Unpin panel", "Mute", "Skip"} <= idle_buttons.keys()
-    assert {"Close", "Compact view", "Settings", "Health", "Threads", "Needs attention"}.isdisjoint(idle_buttons)
+    # A resting pinned panel is only the calm companion view (Mac Build 45): no Pin, Mute, Skip
+    # or other action until the pointer comes over it, and revealing them never resizes the panel.
+    assert {"Unpin panel", "Mute", "Skip", "Close", "Compact view", "Settings", "Health", "Threads",
+            "Needs attention"}.isdisjoint(idle_buttons)
     hover_strip(tray, True)
-    # Mute and Skip stay on a pinned panel (Mac Build 37 parity); the window tools do not.
+    assert settle(tray) == full_size
+    # Hovered, Unpin panel returns on the far right with Mute and Skip; the window tools do not.
     assert {"Unpin panel", "Mute", "Skip"} <= visible_buttons(home).keys()
     assert {"Compact view", "Close", "Settings"}.isdisjoint(visible_buttons(home))
     tray.set_compact(True)

@@ -262,9 +262,10 @@ class App:
         self.root.greyscale_face, self.root.accent_colors = portrait_preferences(settings)
         self.root.amp_hair_speaking = settings.get("amp_hair_speaking") is True
         self.root.show_portrait = show_portrait(settings)
-        from .skin import skin_key
+        from .skin import saved_skin
 
-        self.root.skin = skin_key(settings.get("skin"))
+        # Frosted dark out of the box; an explicit classic-appearance pick keeps the plain look.
+        self.root.skin = saved_skin(settings)
         raw_scale = settings.get("ui_scale", 1.0)
         self.root.ui_scale = float(raw_scale) if type(raw_scale) in (int, float) and not isinstance(raw_scale, bool) else 1.0
         self.root.hair_tint, self.root.glow_colour = variations(settings)
@@ -2948,11 +2949,11 @@ class App:
         paste.focus_set()
 
     def saved_backdrop_opacity(self):
-        from .skin import default_opacity, skin_key
+        from .skin import default_opacity, saved_skin
 
         if OPACITY_KEY not in self.settings:
-            # A chosen theme brings its own glass default (Frosted dark 70, light 78, Clear 12).
-            return default_opacity(skin_key(self.settings.get("skin")), opacity_value(None))
+            # A theme brings its own glass default (Frosted dark 70, light 78, Clear 12).
+            return default_opacity(saved_skin(self.settings), opacity_value(None))
         return opacity_value(self.settings.get(OPACITY_KEY))
 
     def panel_layout(self):
@@ -3487,9 +3488,9 @@ class App:
         # Theme + Layout, as hearwire.com "Make it yours": a chosen theme overrides Appearance,
         # and picking Appearance again returns to the classic Windows look.
         from .hero import Segmented
-        from .skin import LAYOUT_ORDER, LAYOUTS, SKIN_ORDER, SKINS, skin_key
+        from .skin import CLASSIC_SKIN, LAYOUT_ORDER, LAYOUTS, SKIN_ORDER, SKINS, saved_skin
 
-        skin_choice = tk.StringVar(master=window, value=skin_key(self.settings.get("skin")) or "")
+        skin_choice = tk.StringVar(master=window, value=saved_skin(self.settings) or "")
         layout_choice = tk.StringVar(master=window, value=self.panel_layout())
         syncing = False
 
@@ -3930,7 +3931,9 @@ class App:
             if preferences.get("show_portrait") is not False:
                 preferences.pop("show_portrait", None)  # Absent means shown; only "off" is written.
             if not preferences.get("skin"):
-                preferences.pop("skin", None)  # Absent follows Windows' Appearance.
+                # The owner picked the classic Windows appearance: remember that choice, since an
+                # absent theme now means the Frosted dark default (skin.saved_skin).
+                preferences["skin"] = CLASSIC_SKIN
             if preferences.get("panel_layout") == "portrait":
                 preferences.pop("panel_layout", None)  # Absent means Portrait.
             if preferences.get("ui_scale", 1.0) == 1.0:

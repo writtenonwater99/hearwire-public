@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .output import outputs, shortlist
 from .presentation import DEFAULT_VOICE_NAME, WAKE_PHRASE, plain
+from .skin import CONTROL_ROW, PANEL_MARGIN, WAVE_ROW
 
 
 def panel_model(*, paired, reachable, state, device, status="", counts=None,
@@ -155,7 +156,7 @@ def layout_switcher(tray, body, *, after):
         return None
     px = theme.px
     row = ttk.Frame(body)
-    row.pack(fill="x", after=after, pady=(px(8), 0))
+    row.pack(fill="x", after=after, pady=(px(10), 0))
     current = app.panel_layout() if hasattr(app, "panel_layout") else "portrait"
     choice = StringVar(master=row, value=current)
 
@@ -164,7 +165,8 @@ def layout_switcher(tray, body, *, after):
             tray._select(lambda: app.set_panel_layout(key))
 
     switcher = Segmented(row, theme.hero_colors, [(key, LAYOUTS[key]) for key in LAYOUT_ORDER], choice,
-                         font=theme.text_font(11, strong=True), height=px(24), on_pick=pick, name="Layout")
+                         font=theme.text_font(11, strong=True), height=px(26), on_pick=pick, name="Layout",
+                         motion=hero_motion(theme))
     switcher.canvas.pack(fill="x")
     switcher.canvas.focus_key = "panel-layout"
     tray.tooltip(switcher.canvas, "Layout: Portrait, Text only or Pill strip")
@@ -183,7 +185,7 @@ def inbox_preview(tray, body, model):
     if not model.get("connected") or getattr(tray, "pinned", False) or not hasattr(app, "open_thread"):
         return None
     px = theme.px
-    rule = theme.rule(body, pady=(px(8), px(6)))
+    rule = theme.rule(body, pady=(px(12), px(10)))
     width = px(352)
 
     def open_row(row):
@@ -194,7 +196,7 @@ def inbox_preview(tray, body, model):
                            icon_for=lambda row: brand_photo(theme, row.get("agent") or "", row.get("model") or "",
                                                             size=13),
                            font=theme.text_font(12), mono_font=theme.mono_font(10),
-                           row_height=px(24), text_hook=glass_hook(theme),
+                           row_height=px(30), gap=px(4), motion=hero_motion(theme), text_hook=glass_hook(theme),
                            trim=lambda text, room: theme.trim(text, room * 96 // theme.dpi, theme.meta_font))
     preview.canvas.accessible_name = "Inbox"
 
@@ -202,7 +204,7 @@ def inbox_preview(tray, body, model):
         if not preview.canvas.winfo_exists():
             return
         visible = preview.update(rows or ())
-        for widget, pady in ((rule, (px(8), px(6))), (preview.canvas, (0, px(2)))):
+        for widget, pady in ((rule, (px(12), px(10))), (preview.canvas, (0, px(4)))):
             if visible and not widget.winfo_manager():
                 widget.pack(fill="x", anchor="w", pady=pady)
             elif not visible and widget.winfo_manager():
@@ -295,6 +297,12 @@ class PlaybackHeading:
             self.signal_area.pack(side="left", fill="both", expand=True)
         self.status = caption(self.theme, self.signal_area, size=12, bold=True, ink="muted")
         self.status.pack(side="left")
+        if not self.compact:
+            # A fixed status line: the live waveform mark appearing beside it never nudges the title.
+            spec = self.theme.text_font(12, strong=True)
+            status_h = self.theme.pixel_font(spec).metrics("linespace") if hasattr(self.theme, "pixel_font") else px(16)
+            self.tag.configure(height=max(status_h, px(16)))
+            self.tag.pack_propagate(False)
         self.title_row = ttk.Frame(text)
         self.title_row.pack(fill="x", pady=(px(2), 0))
         if not compact:
@@ -309,12 +317,18 @@ class PlaybackHeading:
             from .portrait import EYE_STEPS
 
             # A smooth ribbon in the theme's wave colour, where the bars used to sit.
-            self.wave = WaveRibbon(text, self.theme.hero_colors, width=px(124), height=px(22),
+            # A fixed-height row: speech swells the ribbon inside it, never the layout around it.
+            self.wave = WaveRibbon(text, self.theme.hero_colors, width=px(136), height=px(WAVE_ROW),
                                    line_width=max(2, px(2)), motion=hero_motion(self.theme),
                                    level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
-            self.wave.canvas.pack(anchor="w", pady=(px(4), px(2)))
+            self.wave.canvas.pack(anchor="w", pady=(px(4), px(4)))
         line = ttk.Frame(text)
         line.pack(fill="x", pady=(px(1), 0))
+        if not compact:
+            # The control row keeps its height whether Mute and Skip show, hide (pinned rest) or change.
+            line.configure(height=px(CONTROL_ROW))
+            line.pack_propagate(False)
+        self.control_row = line
         self.actions = ttk.Frame(line)
         self.actions.pack(side="right")
         self.detail_row = ttk.Frame(line)
@@ -343,7 +357,7 @@ class PlaybackHeading:
             button(self.capture_actions, "Cancel", tray.controller.cancel_talk, "Quiet.TButton").pack(side="right")
             self.escape_hint = caption(self.theme, self.capture_actions, "Esc cancels", ink="muted")
             self.escape_hint.pack(side="right")
-            self.theme.rule(body, pady=(px(7), px(9)))
+            self.theme.rule(body, pady=(px(12), px(10)))
         self.paint_talk(model)
         if self.compact:
             if not self.portrait.instate(["disabled"]):
@@ -794,9 +808,25 @@ def output_controls(tray, body, model, *, compact=False):
         skip.configure(image=(skip_image, "disabled", theme.icon("Skip", ink="disabled_ink", gap=0)), compound="image")
     if compact:
         skip.configure(padding=(px(4), 0))
-    skip.grid(row=0, column=1, sticky="ew", padx=(px(2 if compact else 3), 0))
+    skip.grid(row=0, column=1, sticky="ew", padx=(px(2 if compact else 6), 0))
     mute.pinned_action = skip.pinned_action = True
     playback.pinned_actions = (mute, skip)
+
+    def pinned_reveal(visible):
+        """A pinned panel at rest is only the calm companion view; Mute and Skip return on hover.
+
+        Hidden controls lose their pin-layer hotspots, so a resting pinned panel takes no clicks;
+        the control row keeps its height, so nothing moves when they come back."""
+        for control in (mute, skip):
+            try:
+                if visible and not control.winfo_manager():
+                    control.grid()
+                elif not visible and control.winfo_manager():
+                    control.grid_remove()
+            except Exception:
+                pass
+
+    playback.hover_reveal = pinned_reveal if getattr(tray, "pinned", False) else None
     if not compact and getattr(tray, "pinned", False):
         from .hero import Pill
 
@@ -1268,6 +1298,31 @@ def caption(theme, parent, text="", *, size=12, bold=False, surface="bg", ink="f
                  foreground=theme.colors[ink], font=font or theme.text_font(size, strong=bold), **options)
 
 
+def pinned_debloat(tray, content, playback):
+    """Install the pinned panel's hover reveal: at rest only the calm companion view shows
+    (portrait, title, wave, captions, the PINNED note); hovering brings back the brand, Pin,
+    Mute and Skip. Every hidden piece keeps its space, so the frame never changes height."""
+    if not getattr(tray, "pinned", False) or playback is None:
+        return None
+    brand = getattr(content, "header_brand", None)
+
+    def hover_reveal(visible):
+        action = getattr(playback, "hover_reveal", None)
+        if action is not None:
+            action(visible)
+        try:
+            if brand is not None and brand.winfo_exists():
+                want = "Hearwire" if visible else ""
+                if brand.cget("text") != want:
+                    brand.configure(text=want)
+        except Exception:
+            pass
+
+    content.hover_reveal = hover_reveal
+    hover_reveal(bool(getattr(content.window_tools, "revealed", False)))
+    return hover_reveal
+
+
 def size_button(tray, parent, *, compact):
     mode = icon_button(tray, parent, "Compact view" if compact else "Expand view",
                        lambda: tray.set_compact(compact))
@@ -1308,12 +1363,13 @@ def render_header(tray, content, model, *, before=None, home=False):
     theme.prepare_panel()
     px = theme.px
     pinned = bool(getattr(tray, "pinned", False))
-    header = ttk.Frame(content, padding=(px(16), px(10), px(14), px(8)))
+    header = ttk.Frame(content, padding=(px(PANEL_MARGIN), px(10), px(PANEL_MARGIN), px(8)))
     content.header = header
     header.pack(fill="x", **({"before": before} if before is not None else {}))
     header.columnconfigure(1, weight=1)
     brand = caption(theme, header, "Hearwire", font=theme.text_font(15, strong=True))
     brand.grid(row=0, column=0, sticky="w")
+    content.header_brand = brand
     if not pinned:
         tray.drag_header(header)
         tray.drag_header(brand)
@@ -1367,14 +1423,18 @@ def window_tools(tray, content, slot, *, compact, can_resize=True):
     grip = getattr(content, "compact_grip", None)
 
     def reveal(visible):
-        # Expanded Home and Pinned mode always keep their right-hand Pin/window rail visible
-        # (matching Mac Build 30–34); unpinned Compact Strip reveals its top-right rail on hover/focus.
-        always_shown = (not compact) or bool(tray.pinned)
-        visible = always_shown or visible or tray.pin_hint_active()
+        # Mac Build 45: the Pin (and the window rail with it) shows only while the pointer is over
+        # the panel or the keyboard is in it, in the expanded panel and the Pill strip alike. The
+        # slot keeps its size, so revealing never moves anything.
+        visible = bool(visible or tray.pin_hint_active())
+        bar.revealed = visible
         if visible and not bar.winfo_manager():
             bar.place(relx=1, rely=.5, anchor="e")
         elif not visible and bar.winfo_manager():
             bar.place_forget()
+        hook = getattr(content, "hover_reveal", None)
+        if hook is not None:
+            hook(visible)
         if grip is not None and grip.winfo_exists():
             grip.reveal(bool((hovered or keyboard()) and not tray.pinned))
         tray.pin_layer.queue_hotspot()
@@ -1403,6 +1463,7 @@ def window_tools(tray, content, slot, *, compact, can_resize=True):
         reveal(hovered or keyboard() or tray.pin_layer.hovered())
 
     slot.bind("<Map>", update, add="+")
+    bar.revealed = False
     content.window_tools = bar
     bar.handle_input = update
     bar.pointer = pointer
@@ -1428,6 +1489,7 @@ def render_compact(tray, content, model):
         pin_slot = ttk.Frame(playback.surface)
         pin_slot.pack(side="right", padx=(px(6), 0))
         window_tools(tray, content, pin_slot, compact=True)
+        pinned_debloat(tray, content, playback)
     else:
         window_tools(tray, content, playback.tools, compact=True)
         app = tray.controller
@@ -1556,6 +1618,7 @@ def render(tray, content, model):
     label = partial(caption, theme)
     content.compact_view = getattr(tray, "compact", False) is True and model["connection"] != "Not paired"
     content.window_tools = content.talk_face = None
+    content.hover_reveal = content.header_brand = None
     content.speaker_list = None
     if content.compact_view:
         render_compact(tray, content, model)
@@ -1571,7 +1634,7 @@ def render(tray, content, model):
                       width=px(width_dip - 2) - px(7), height=1, takefocus=False)
     viewport.pack(side="left", fill="both", expand=True)
     content.output_viewport = viewport
-    body = ttk.Frame(viewport, padding=(px(16), px(12), px(9), px(12)))
+    body = ttk.Frame(viewport, padding=(px(PANEL_MARGIN), px(8), px(9), px(PANEL_MARGIN)))
     content.output_body = body
     body_id = viewport.create_window(0, 0, window=body, anchor="nw", width=px(width_dip - 2) - px(7))
 
@@ -1589,6 +1652,7 @@ def render(tray, content, model):
             button(actions, "Use local Hearwire", app.use_local).pack(side="left", padx=(px(8), 0))
     else:
         playback = output_controls(tray, body, model)
+        pinned_debloat(tray, content, playback)
     if playback is not None:
         content.talk_face = playback.portrait
     if model["wake"] and model["connected"]:

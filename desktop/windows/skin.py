@@ -7,6 +7,8 @@ Colours and timings come from hearwire-site customize.css / customize.js:
 * Frosted light (default 78 %): lavender-white glass rgb(250 247 253), deep plum ink.
 * Clear glass   (default 12 %): the dark inks over an ultra-thin rgb(20 16 28) glass.
 
+A fresh install opens in Frosted dark (`DEFAULT_SKIN`), as the Mac panel does; only an owner who
+explicitly picks the classic Windows appearance in Settings gets the plain look back.
 High Contrast never takes a skin: `skin_palette` returns the contrast palette untouched.
 """
 from math import exp, pi, sin
@@ -54,6 +56,8 @@ SKINS = {
 }
 SKIN_ORDER = ("dark", "light", "clear")
 SKIN_KEY = "skin"
+DEFAULT_SKIN = "dark"   # Frosted dark out of the box.
+CLASSIC_SKIN = "system"  # Saved when the owner explicitly picks the classic Windows appearance.
 
 LAYOUTS = {"portrait": "Portrait", "text": "Text only", "pill": "Pill strip"}
 LAYOUT_ORDER = ("portrait", "text", "pill")
@@ -65,12 +69,20 @@ def skin_key(value):
 
 
 def saved_skin(settings):
-    """The owner's theme, or None to follow Windows' light/dark (the pre-skin "System" choice)."""
+    """The theme to draw: the owner's chosen one, the frosted twin of an older explicit Light/Dark
+    appearance, or Frosted dark when nothing was ever chosen.
+
+    Any other saved `skin` (CLASSIC_SKIN, written when the owner picks the classic Windows
+    appearance in Settings) is an explicit choice of the plain look, so it stays None."""
     chosen = skin_key(settings.get(SKIN_KEY))
     if chosen:
         return chosen
+    if SKIN_KEY in settings:
+        return None
     appearance = settings.get("appearance")
-    return appearance if appearance in ("light", "dark") else None
+    if appearance in ("light", "dark"):
+        return appearance
+    return DEFAULT_SKIN
 
 
 def resolve_skin(skin, mode):
@@ -94,10 +106,20 @@ def tokens(skin):
     s = SKINS[skin]
     return dict(skin=skin, surface=s.surface, wave=s.wave, wave_low=s.wave_low, lime=LIME, lime_ink=LIME_INK,
                 chip=s.chip, active=s.active, need=s.need, seg_fill=LAVENDER, seg_ink=LIME_INK,
+                **glass_tokens(s.fg, s.surface),
                 # .hwc-seg track and the .hwc-eq well (#120f17 -> #1b1622, line #2f2839).
                 track="#EDE7F3" if s.mode == "light" else "#17131E",
                 track_line="#D9CFE3" if s.mode == "light" else "#2F2839",
                 eq_ground="#16121D", eq_line="#2F2839", eq_low="#7D5FA0", eq_high=LAVENDER)
+
+
+def glass_tokens(ink, surface):
+    """Translucent-glass fills drawn as ink over the surface: pill rest/hover/press, inbox cards and
+    the hairline. Opaque colours, so they draw the same over the acrylic and the flat fallback."""
+    return dict(glass_fill=mix(ink, surface, .07), glass_hover=mix(ink, surface, .13),
+                glass_pressed=mix(ink, surface, .19), glass_line=mix(ink, surface, .14),
+                hairline=mix(ink, surface, .11), card_fill=mix(ink, surface, .045),
+                card_hover=mix(ink, surface, .095))
 
 
 def skin_palette(skin, mode, palette, *, glass=False):
@@ -126,7 +148,10 @@ def hero_palette(skin, mode, colors):
                     chip=colors.get("card", colors["bg"]), active=colors["fg"], need=colors["fg"],
                     seg_fill=colors.get("accent", colors["fg"]), seg_ink=colors.get("on_accent", colors["bg"]),
                     track=colors["bg"], track_line=colors["fg"], eq_ground=colors["bg"], eq_line=colors["fg"],
-                    eq_low=colors["fg"], eq_high=colors["fg"])
+                    eq_low=colors["fg"], eq_high=colors["fg"],
+                    glass_fill=colors["bg"], glass_hover=colors.get("card", colors["bg"]),
+                    glass_pressed=colors.get("card", colors["bg"]), glass_line=colors["fg"], hairline=colors["fg"],
+                    card_fill=colors["bg"], card_hover=colors.get("card", colors["bg"]))
     if "lime" in colors:
         return dict(colors)
     return dict(colors, **tokens(resolve_skin(skin, mode)))
@@ -153,12 +178,44 @@ def layout_after_resize(compact, show_portrait):
     return "pill" if compact else ("portrait" if show_portrait else "text")
 
 
+# ---------------------------------------------------------------- motion + rhythm
+
+# The Mac panel's calm rhythm, in DIP: 16 outer margin, an 8-step vertical grid, and fixed rows
+# for the wave, the control row and the caption block so speech never moves the layout.
+PANEL_MARGIN = 16
+RHYTHM = 8
+WAVE_ROW = 24
+CONTROL_ROW = 30
+PILL_RADIUS = 15       # Mute / Skip glass pills: fully rounded at CONTROL_ROW.
+CARD_RADIUS = 10       # Inbox row cards.
+SEGMENT_RADIUS = 12    # The Portrait | Text only | Pill strip track (selection inset 3).
+
+HOVER_REVEAL = .18     # Seconds a hover reveal / hover fill takes to ease in.
+HOVER_GRACE = .22      # Seconds the pointer may leave before revealed chrome hides again.
+SEGMENT_SLIDE = .24    # Seconds the segmented selection takes to glide to a new choice.
+
+
+def ease_out_cubic(u):
+    """1 - (1 - u)^3 on 0..1: fast to respond, soft to land."""
+    u = max(0., min(1., u))
+    return 1 - (1 - u) ** 3
+
+
+def eased(start, end, elapsed, duration):
+    """The value `elapsed` seconds into a cubic ease-out from `start` to `end`."""
+    if duration <= 0:
+        return end
+    return start + (end - start) * ease_out_cubic(elapsed / duration)
+
+
 # ---------------------------------------------------------------- wave ribbon
 
 RIBBON_SAMPLES = 48
 RIBBON_IDLE = .08      # A calm, nearly flat line between lines.
 RIBBON_STILL = .45     # Reduce Motion / Low resource: one still, gentle curve while speaking.
-RIBBON_EASE = 7.       # Amplitude easing rate (1/s): no jumps between frames.
+RIBBON_EASE = 7.       # Level-following rate (1/s) while speaking: no jumps between frames.
+RIBBON_FADE = .4       # Seconds speech takes to swell in or settle out (cubic ease-out).
+RIBBON_IDLE_OPACITY = .45   # The resting line is a soft, quieter stroke; speech brings it to full ink.
 
 
 def ribbon_envelope(x):
@@ -180,6 +237,15 @@ def ribbon_amplitude(*, speaking, motion=True, level=None):
 def ribbon_ease(current, target, dt, rate=RIBBON_EASE):
     k = 1 - exp(-max(0., dt) * rate)
     return current + (target - current) * k
+
+
+def ribbon_presence(start, speaking, elapsed, duration=RIBBON_FADE):
+    """Speech presence 0..1, `elapsed` seconds into a cubic ease-out from `start` toward speaking."""
+    return eased(start, 1. if speaking else 0., elapsed, duration)
+
+
+def ribbon_opacity(presence):
+    return RIBBON_IDLE_OPACITY + (1 - RIBBON_IDLE_OPACITY) * max(0., min(1., presence))
 
 
 def wave_ribbon(t, samples, *, amplitude, phase=0.):

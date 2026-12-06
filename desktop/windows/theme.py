@@ -11,7 +11,7 @@ from .control_glyphs import CONTROL_GLYPHS, glyph_image, glyph_png
 from .glass_text import edge_ink, outline_image, png, shadow_image, watch_caption, watch_label
 from .glass_ink import GlassInk
 from .design import control_colours, glow_ink, mark_swatch
-from .skin import hero_palette, resolve_skin, skin_key, skin_mode, skin_palette
+from .skin import CONTROL_ROW, PILL_RADIUS, hero_palette, resolve_skin, skin_key, skin_mode, skin_palette
 from .press import held, keep_presses
 from .playback_motion import _allows_motion
 from .tray import _bind
@@ -386,7 +386,7 @@ class Theme:
         s.configure("Tooltip.TLabel", background=p["card"], foreground=p["fg"],
                     font=self.text_font(12), padding=(self.px(8), self.px(4)))
         s.configure("TEntry", padding=5)
-        s.configure("Rule.TFrame", background=p["border"])
+        s.configure("Rule.TFrame", background=p["border"] if self.contrast else p.get("hairline", p["border"]))
         s.configure("Panel.TFrame", borderwidth=1, relief="solid", bordercolor=p["outer_line"])
         s.configure("Native.Panel.TFrame", borderwidth=0)
         for name, trough in (("Vertical.TScrollbar", "bg"), ("Card.Vertical.TScrollbar", "card")):
@@ -572,14 +572,31 @@ class Theme:
                 "selected": ("bg", "bg", 1), "selected active": ("hover", "hover", 1),
                 "selected pressed": ("pressed", "pressed", 1), "selected focus": ("bg", "focus", 2),
             })
-        states = {state: self.rounded(("mute", state), 6, p[fill], p[line], weight,
-                                     gap=p["bg"] if state == "selected focus" else None)
-                  for state, (fill, line, weight) in mute_states.items()}
+        glass_pills = "glass_fill" in p and not self.contrast
+        if glass_pills:
+            # Mute / Skip as translucent glass pills (Mac Build 45): fully rounded, anti-aliased,
+            # a hairline edge, hover and press that only brighten the glass.
+            radius = self.px(PILL_RADIUS)
+            pill_states = {
+                "normal": ("glass_fill", "glass_line", 1), "active": ("glass_hover", "glass_line", 1),
+                "pressed": ("glass_pressed", "glass_line", 1), "focus": ("glass_fill", "focus", 2),
+                "selected": ("glass_pressed", "glass_line", 1), "selected active": ("glass_hover", "glass_line", 1),
+                "selected pressed": ("glass_pressed", "glass_line", 1), "selected focus": ("glass_pressed", "focus", 2),
+                "disabled": ("card_fill", "card_fill", 1),
+            }
+            states = {state: self.smooth_surface(("mute-pill", state), radius, p[fill], p[line], weight)
+                      for state, (fill, line, weight) in pill_states.items()}
+        else:
+            radius = self.px(6)
+            states = {state: self.rounded(("mute", state), 6, p[fill], p[line], weight,
+                                         gap=p["bg"] if state == "selected focus" else None)
+                      for state, (fill, line, weight) in mute_states.items()}
         if action not in s.element_names():
             order = ("disabled", "selected pressed", "selected focus", "selected active", "selected",
                      "pressed", "focus", "active")
             s.element_create(action, "image", states["normal"], *((state, states[state]) for state in order),
-                             border=self.px(6), padding=0, width=2 * self.px(6) + 1, height=self.px(30), sticky="nswe")
+                             border=radius, padding=0, width=2 * radius + 1, height=self.px(CONTROL_ROW),
+                             sticky="nswe")
             s.layout("OutputAction.TCheckbutton", [(action, {"sticky": "nswe", "children": [
                 ("Checkbutton.label", {"sticky": "nswe"})
             ]})])
@@ -619,9 +636,18 @@ class Theme:
             s.configure(name, background=p["card"])
         for name in ("Quiet.TButton", "CardIcon.TButton"):
             s.configure(name, padding=(self.px(5), 0))
-        pin = [self.rounded(("pin", state), 6, p[fill], p[edge], weight)
-               for state, fill, edge, weight in (("normal", "bg", "bg", 1), ("active", "hover", "hover", 1),
-                                                  ("focus", "bg", "focus", 2), ("pressed", "pressed", "pressed", 1))]
+        if glass_pills:
+            # The pin rests on bare glass and gets a soft round glass disc on hover / press.
+            pin = [self.smooth_surface(("pin-disc", state), self.px(10), p[fill], p[edge], weight)
+                   if fill != "bg" or edge != "bg" else self.rounded(("pin", state), 6, p["bg"], p["bg"], 1)
+                   for state, fill, edge, weight in (("normal", "bg", "bg", 1),
+                                                      ("active", "glass_hover", "glass_hover", 1),
+                                                      ("focus", "glass_fill", "focus", 2),
+                                                      ("pressed", "glass_pressed", "glass_pressed", 1))]
+        else:
+            pin = [self.rounded(("pin", state), 6, p[fill], p[edge], weight)
+                   for state, fill, edge, weight in (("normal", "bg", "bg", 1), ("active", "hover", "hover", 1),
+                                                      ("focus", "bg", "focus", 2), ("pressed", "pressed", "pressed", 1))]
         if "Pin.surface" not in s.element_names():
             s.element_create("Pin.surface", "image", pin[0], ("pressed", pin[3]), ("focus", pin[2]), ("active", pin[1]),
                              border=self.px(6), padding=0,
@@ -968,6 +994,30 @@ class Theme:
         else:
             self.paint_round(image, w, h, radius, color, border, edge)
         return image
+
+    def smooth_surface(self, name, radius, color, border, width):
+        """A 4x supersampled, anti-aliased rounded tile for a ttk image element (2r+1 square).
+
+        Edges blend over the panel ground, or over the glass tint with the colour key left in
+        the untouched corners, so the acrylic shows through without a halo (`surfaces`)."""
+        from .surfaces import grounds, surface
+
+        side = 2 * radius + 1
+        ground, key = grounds(self.colors)
+        image = surface(side, side, radius + .5, color, ground, outline=border if border != color else None,
+                        weight=self.px(width), key=key)
+        photo = self.images.get(name)
+        if photo is None:
+            photo = self.images[name] = PhotoImage(master=self.root)
+        from io import BytesIO
+
+        encoded = BytesIO()
+        image.save(encoded, format="PNG")
+        fresh = PhotoImage(master=self.root, data=encoded.getvalue(), format="png")
+        photo.configure(width=side, height=side)
+        photo.blank()
+        photo.tk.call(str(photo), "copy", str(fresh))
+        return photo
 
     @staticmethod
     def round_layer(image, width, height, radius, color, inset, top_only):

@@ -160,12 +160,18 @@ def test_pinned_home_passes_clicks_through_and_the_pin_toggles_in_one_click(pinn
     assert backdrop.passthrough
     if backdrop.catcher is not None:
         assert not user.IsWindowVisible(backdrop.catcher)  # Nothing catches the glass while pinned.
-    # Resting and hovered, a pinned panel shows Unpin panel on the far right plus Mute and Skip,
-    # each with its own hotspot, while passing clicks through everywhere else.
+    # At rest a pinned panel is only the calm companion view: no Pin, Mute or Skip and no
+    # hotspots, so every click passes through. Hovered, Unpin panel shows on the far right plus
+    # Mute and Skip, each with its own hotspot (Mac Build 45).
+    tray.pin_hint_until = 0.0  # The brief "pinned" hint has passed.
+    hover(tray, False)
     bar = tray.pages.home.window_tools
-    assert bar.winfo_ismapped()
+    assert not bar.winfo_ismapped()
     assert layer.face_hotspot is None
-    for is_inside in (False, True):
+    resting = visible_buttons(tray.pages.home)
+    assert {"Unpin panel", "Mute", "Skip"}.isdisjoint(resting)
+    assert layer.hotspot is None or not user.IsWindowVisible(layer.hotspot)
+    for is_inside in (True,):
         hover(tray, is_inside)
         buttons = visible_buttons(tray.pages.home)
         assert {"Unpin panel", "Mute", "Skip"} <= buttons.keys()
@@ -254,10 +260,10 @@ def test_a_pinned_panel_shows_its_pin_when_it_appears_and_hiding_keeps_the_pin(p
     settle(tray)
     layer.suspend()
     base = user.GetWindowLongW(layer.panel_hwnd(), -20)
-    hover(tray, False)
+    hover(tray, True)
     assert layer.passing
     bar = tray.pages.home.window_tools
-    assert bar.winfo_ismapped() and bar.pin.cget("text") == "Unpin panel"
+    assert bar.winfo_ismapped() and bar.pin.cget("text") == "Unpin panel"  # Hover reveals the pin.
     layer.place_hotspot()
     assert layer.hotspot and user.IsWindowVisible(layer.hotspot)
 

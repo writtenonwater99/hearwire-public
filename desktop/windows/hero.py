@@ -4,12 +4,16 @@ inline inbox preview, rounded pills, the layout switcher and the Sound mix EQ.
 Plain Tk only (no ttk styles, no Windows calls), so each piece draws and animates under any Tk.
 Every piece reads its colours from a skin palette (`skin.skin_palette`) and animates only while
 `motion()` is true and the canvas is mapped; otherwise it draws one still frame.
+
+Rounded shapes are 4x supersampled, anti-aliased surfaces (`surfaces.canvas_surface`), so pills,
+the segmented track and inbox cards have the Mac panel's crisp, smooth corners.
 """
 import time
 from math import sin
 from tkinter import Canvas
 
 from . import skin
+from .surfaces import canvas_surface
 
 FRAME_MS = 40
 
@@ -121,7 +125,9 @@ class Pill:
         width, height, image_w, gap = self.measure()
         canvas.configure(width=width, height=height)
         radius = height / 2 if self.radius is None else self.radius
-        _round_rect(canvas, 0, 0, width, height, radius, fill=p.get(self.fill, self.fill), outline="")
+        fill = p.get(self.fill, self.fill)
+        if fill != p["bg"]:  # A pill on its own ground is just its label (the quiet PINNED note).
+            canvas_surface(canvas, 0, 0, width, height, radius, fill, p)
         x = self.pad[0]
         if self.image:
             canvas.create_image(x, height / 2, image=self.image, anchor="w")
@@ -171,7 +177,12 @@ class VoiceFace:
 class WaveRibbon(_Animated):
     """A smooth, tapered sine ribbon in the theme's wave colour (Frosted dark/light, Clear glass,
     High Contrast). A soft back strand in `wave_low` trails the bright front strand; both are
-    spline-smoothed canvas lines. Under Reduce Motion or Low resource it holds one still curve."""
+    spline-smoothed canvas lines.
+
+    Speech swells in and settles out over `skin.RIBBON_FADE` (~400 ms, cubic ease-out): amplitude
+    and stroke opacity rise together, so starting or stopping a line never snaps. The canvas has a
+    fixed size, so the ribbon never moves the layout. Under Reduce Motion or Low resource it holds
+    one still curve and changes state at once."""
 
     def __init__(self, parent, palette, *, width=124, height=26, samples=skin.RIBBON_SAMPLES, line_width=2,
                  motion=None, level=None):
@@ -179,6 +190,9 @@ class WaveRibbon(_Animated):
         self.samples, self.line_width, self.level = samples, line_width, level
         self.speaking = False
         self.amplitude = skin.RIBBON_IDLE
+        self.presence = 0.                 # 0 idle .. 1 speaking, eased.
+        self.fade_from, self.fade_elapsed = 0., skin.RIBBON_FADE
+        self.follow = skin.RIBBON_IDLE     # The speaking amplitude, following the voice level.
         self.last = None
         self.points = []
         canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
@@ -195,31 +209,51 @@ class WaveRibbon(_Animated):
         speaking = bool(speaking)
         if speaking != self.speaking:
             self.speaking = speaking
+            self.fade_from, self.fade_elapsed = self.presence, 0.
             self.last = None
-            self.kick() if speaking and self.motion() else self.frame(0, False)
+            # Ease both ways while motion is allowed; otherwise switch in one still frame.
+            self.kick() if self.motion() else self.frame(0, False)
 
     def wants_motion(self):
         # Keep easing down to the idle line after speech ends, then stop.
-        return self.speaking or abs(self.amplitude - skin.RIBBON_IDLE) > .01
+        return self.speaking or self.presence > .002
+
+    def opacity(self):
+        return skin.ribbon_opacity(self.presence)
 
     def colours(self):
+        from .surfaces import grounds
+
         p = self.palette
         front = p.get("wave", skin.LAVENDER)
         back = p.get("wave_low", front)
+        ground = grounds(p)[0]
+        share = self.opacity()
         try:
-            back = skin.mix(back, p["bg"], .7)
+            back = skin.mix(back, ground, .7 * share)
+            if share < .999:
+                front = skin.mix(front, ground, share)
         except (KeyError, TypeError, ValueError):
             pass
         return front, back
 
     def frame(self, t, moving):
         level = self.level() if callable(self.level) else None
-        target = skin.ribbon_amplitude(speaking=self.speaking, motion=moving, level=level)
+        speech = skin.ribbon_amplitude(speaking=True, motion=moving, level=level)
         now = time.monotonic()
-        if moving and self.last is not None:
-            self.amplitude = skin.ribbon_ease(self.amplitude, target, now - self.last)
+        if moving:
+            dt = now - self.last if self.last is not None else 0.
+            self.fade_elapsed += max(0., dt)
+            self.presence = skin.ribbon_presence(self.fade_from, self.speaking, self.fade_elapsed)
+            if self.last is not None:
+                self.follow = skin.ribbon_ease(self.follow, speech, dt)
+            elif self.presence < .05:
+                self.follow = speech  # Swelling from rest: aim at the voice at once; presence eases it in.
         else:
-            self.amplitude = target
+            self.presence = 1. if self.speaking else 0.
+            self.fade_from, self.fade_elapsed = self.presence, skin.RIBBON_FADE
+            self.follow = speech
+        self.amplitude = skin.RIBBON_IDLE + (self.follow - skin.RIBBON_IDLE) * self.presence
         self.last = now if moving else None
         clock = t if moving else 0.
         width, middle = self.ribbon_w, self.ribbon_h / 2
@@ -240,29 +274,58 @@ class WaveRibbon(_Animated):
 
 
 class InboxPreview:
-    """PINNED & ACTIVE / WORKING / NEEDS YOU: compact live rows that open their thread on click."""
+    """PINNED & ACTIVE / WORKING / NEEDS YOU: live rows on soft rounded cards that open their thread.
+
+    Every row sits on the same anti-aliased card surface; the hovered row's card eases to a
+    brighter glass fill over `skin.HOVER_REVEAL` while motion is allowed."""
 
     def __init__(self, parent, palette, rows, *, width, on_open, icon_for=None, font=None, mono_font=None,
-                 row_height=22, text_hook=None, trim=None):
+                 row_height=22, text_hook=None, trim=None, gap=4, motion=None):
         self.palette, self.width, self.on_open = palette, width, on_open
         self.icon_for = icon_for or (lambda _row: None)
         self.font = font or ("TkDefaultFont", 9)
         self.mono = mono_font or ("TkFixedFont", 7, "bold")
         self.row_h, self.text_hook = row_height, text_hook or TextHook()
+        self.gap = gap
+        self.motion = motion or (lambda: False)
         self.trim = trim or (lambda text, _width: text)
         self.canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
                              width=width, height=1, takefocus=False)
         self.hits, self.hover = [], None
+        self.hover_since, self.fade_job, self.fading_out = 0., None, None
         self.canvas.bind("<Configure>", self.resize, add="+")
-        self.canvas.bind("<Motion>", self.motion, add="+")
+        self.canvas.bind("<Motion>", self.motion_event, add="+")
         self.canvas.bind("<Leave>", lambda _e: self.set_hover(None), add="+")
         self.canvas.bind("<ButtonRelease-1>", self.click, add="+")
+        self.canvas.bind("<Destroy>", lambda _e: self.stop_fade(), add="+")
         self.update(rows)
 
     def update(self, rows):
         self.sections = skin.inbox_sections(rows)
         self.draw()
         return bool(self.sections)
+
+    def hover_share(self):
+        """How far the hover fill has eased in (0..1); 1 at once without motion."""
+        if not self.motion():
+            return 1.
+        return skin.ease_out_cubic((time.monotonic() - self.hover_since) / skin.HOVER_REVEAL)
+
+    def card_fill(self, row, share):
+        p = self.palette
+        rest = p.get("card_fill", p.get("card", p["bg"]))
+        if row.get("pinned") is True and skin.inbox_tone(row) == "active":
+            rest = p.get("glass_fill", p.get("chip", rest))
+        lit = p.get("card_hover", p.get("chip", rest))
+        key = id(row)
+        try:
+            if key == self.hover:
+                return skin.mix(lit, rest, share)
+            if key == self.fading_out:
+                return skin.mix(lit, rest, 1 - share)
+        except (TypeError, ValueError):
+            return lit if key == self.hover else rest
+        return rest
 
     def draw(self):
         from tkinter import font as tkfont
@@ -275,17 +338,19 @@ class InboxPreview:
         self.hits = []
         mono_h = tkfont.Font(root=canvas, font=self.mono).metrics("linespace")
         status_face = tkfont.Font(root=canvas, font=self.font)
+        share = self.hover_share()
+        radius = min(skin.CARD_RADIUS, self.row_h / 2.4)
+        pad = max(8, round(self.row_h * .38))
         y = 0
         for number, (heading, rows) in enumerate(self.sections):
-            y += 7 if number else 0
-            self.text_hook(canvas, 7, y, heading, self.mono, p["muted"])
-            y += mono_h + 3
-            for row in rows:
-                top = y
-                hovered = self.hover is not None and self.hover == id(row)
-                if hovered or row.get("pinned") is True and skin.inbox_tone(row) == "active":
-                    _round_rect(canvas, 0, top, self.width, top + self.row_h, 8, fill=p["chip"], outline="")
-                x = 7
+            y += 10 if number else 0
+            self.text_hook(canvas, 2, y, heading, self.mono, p.get("dim", p["muted"]))
+            y += mono_h + 4
+            for index, row in enumerate(rows):
+                top = y + (self.gap if index else 0)
+                canvas_surface(canvas, 0, top, self.width, top + self.row_h, radius, self.card_fill(row, share), p,
+                               tags=("card",))
+                x = pad
                 icon = self.icon_for(row)
                 if icon is not None:
                     canvas.create_image(x, top + self.row_h / 2, image=icon, anchor="w")
@@ -294,12 +359,12 @@ class InboxPreview:
                 tone = skin.inbox_tone(row)
                 ink = p["active"] if tone == "active" else p["need"] if tone == "need" else p["muted"]
                 status_w = status_face.measure(status)
-                title_room = max(20, self.width - x - status_w - 18)
+                title_room = max(20, self.width - x - status_w - pad - 12)
                 title = self.trim(thread_title(row), title_room)
                 self.text_hook(canvas, x, top + self.row_h / 2, title, self.font, p["fg"], anchor="w")
-                self.text_hook(canvas, self.width - 7, top + self.row_h / 2, status, self.font, ink, anchor="e")
+                self.text_hook(canvas, self.width - pad, top + self.row_h / 2, status, self.font, ink, anchor="e")
                 self.hits.append((top, top + self.row_h, row))
-                y += self.row_h
+                y = top + self.row_h
         canvas.configure(height=max(1, y))
         canvas.configure(cursor="hand2" if self.hits else "")
 
@@ -311,13 +376,37 @@ class InboxPreview:
     def row_at(self, y):
         return next((row for top, bottom, row in self.hits if top <= y < bottom), None)
 
+    def stop_fade(self):
+        if self.fade_job is not None:
+            try:
+                self.canvas.after_cancel(self.fade_job)
+            except Exception:
+                pass
+            self.fade_job = None
+
+    def fade_step(self):
+        self.fade_job = None
+        if not self.canvas.winfo_exists():
+            return
+        self.draw()
+        if self.hover_share() < 1:
+            self.fade_job = self.canvas.after(FRAME_MS, self.fade_step)
+        else:
+            self.fading_out = None
+
     def set_hover(self, row):
         key = id(row) if row is not None else None
         if key != self.hover:
-            self.hover = key
+            self.fading_out, self.hover = self.hover, key
+            self.hover_since = time.monotonic()
+            self.stop_fade()
             self.draw()
+            if self.motion() and self.hover_share() < 1:
+                self.fade_job = self.canvas.after(FRAME_MS, self.fade_step)
+            else:
+                self.fading_out = None
 
-    def motion(self, event):
+    def motion_event(self, event):
         self.set_hover(self.row_at(event.y))
 
     def click(self, event):
@@ -429,23 +518,35 @@ class MixEQ(_Animated):
 
 
 class Segmented:
-    """The site's segmented control (.hwc-seg): a dark track, the chosen option in lavender with
-    plum ink. Focusable; Left/Right/Home/End move the choice, Space/Return keep it.
+    """The site's segmented control (.hwc-seg) as a sleek rounded pill: a soft track with a hairline,
+    the chosen option on an anti-aliased lavender thumb with plum ink. The thumb glides to a new
+    choice (cubic ease-out over `skin.SEGMENT_SLIDE`) and a hovered option gets a faint glass fill.
+    Focusable; Left/Right/Home/End move the choice, Space/Return keep it.
 
-    `variable` holds an option key ("" selects none). `on_pick(key)` runs on every user pick."""
+    `variable` holds an option key ("" selects none). `on_pick(key)` runs on every user pick.
+    `motion()` gates the glide (Reduce Motion / Low resource snap)."""
 
-    def __init__(self, parent, palette, options, variable, *, font=None, height=34, on_pick=None, name=""):
+    def __init__(self, parent, palette, options, variable, *, font=None, height=34, on_pick=None, name="",
+                 motion=None):
         self.palette, self.options, self.variable = palette, list(options), variable
         self.font = font or ("TkDefaultFont", 9, "bold")
         self.height, self.on_pick = height, on_pick
+        self.motion = motion or (lambda: False)
         self.canvas = Canvas(parent, highlightthickness=0, borderwidth=0, background=palette["bg"],
                              height=height + 6, width=1, takefocus=True, cursor="hand2")
         self.canvas.accessible_name = name
         self.focused = False
+        self.hovered = None
         self.hits = []
-        self.trace = variable.trace_add("write", lambda *_: self.draw())
+        keys = [key for key, _label in self.options]
+        current = variable.get()
+        self.thumb = float(keys.index(current)) if current in keys else None
+        self.slide_from, self.slide_since, self.slide_job = self.thumb, 0., None
+        self.trace = variable.trace_add("write", lambda *_: self.chosen_changed())
         self.canvas.bind("<Configure>", lambda _e: self.draw(), add="+")
         self.canvas.bind("<ButtonRelease-1>", self.click, add="+")
+        self.canvas.bind("<Motion>", self.hover_at, add="+")
+        self.canvas.bind("<Leave>", lambda _e: self.set_hovered(None), add="+")
         self.canvas.bind("<FocusIn>", lambda _e: self.set_focus(True), add="+")
         self.canvas.bind("<FocusOut>", lambda _e: self.set_focus(False), add="+")
         for key, step in (("Left", -1), ("Right", 1), ("Up", -1), ("Down", 1)):
@@ -464,10 +565,58 @@ class Segmented:
             self.variable.trace_remove("write", self.trace)
         except Exception:
             pass
+        self.stop_slide()
+
+    def stop_slide(self):
+        if self.slide_job is not None:
+            try:
+                self.canvas.after_cancel(self.slide_job)
+            except Exception:
+                pass
+            self.slide_job = None
+
+    def target(self):
+        keys = [key for key, _label in self.options]
+        chosen = self.variable.get()
+        return float(keys.index(chosen)) if chosen in keys else None
+
+    def chosen_changed(self):
+        goal = self.target()
+        if goal is None or self.thumb is None or not self.motion():
+            self.stop_slide()
+            self.thumb = goal
+            self.draw()
+            return
+        self.slide_from, self.slide_since = self.thumb, time.monotonic()
+        self.stop_slide()
+        self.slide()
+
+    def slide(self):
+        self.slide_job = None
+        if not self.canvas.winfo_exists():
+            return
+        goal = self.target()
+        if goal is None:
+            self.thumb = None
+        else:
+            self.thumb = skin.eased(self.slide_from, goal, time.monotonic() - self.slide_since, skin.SEGMENT_SLIDE)
+        self.draw()
+        if goal is not None and abs(self.thumb - goal) > .002:
+            self.slide_job = self.canvas.after(FRAME_MS, self.slide)
+        else:
+            self.thumb = goal
 
     def set_focus(self, focused):
         self.focused = focused
         self.draw()
+
+    def set_hovered(self, key):
+        if key != self.hovered:
+            self.hovered = key
+            self.draw()
+
+    def hover_at(self, event):
+        self.set_hovered(next((key for x1, x2, key in self.hits if x1 <= event.x < x2), None))
 
     def pick(self, key):
         if key != self.variable.get():
@@ -498,19 +647,29 @@ class Segmented:
         width = max(canvas.winfo_width(), 60 * len(self.options))
         track = p.get("track") or skin.mix("#000000", p.get("card", p["bg"]), .3)
         top = 3
-        _round_rect(canvas, 0, top, width, top + self.height, 12, fill=track,
-                    outline=p.get("focus", skin.LIME) if self.focused else p.get("track_line", p.get("card_line", track)),
-                    width=2 if self.focused else 1)
+        radius = min(skin.SEGMENT_RADIUS, self.height / 2)
+        line = p.get("focus", skin.LIME) if self.focused else p.get("track_line", p.get("card_line", track))
+        canvas_surface(canvas, 0, top, width, top + self.height, radius, track, p,
+                       outline=line, weight=2 if self.focused else 1, tags=("track",))
         inner = 3
         cell = (width - inner * 2 - inner * (len(self.options) - 1)) / len(self.options)
         self.hits = []
         chosen = self.variable.get()
+        thumb = self.thumb if self.thumb is not None else self.target()
+        if self.hovered is not None and self.hovered != chosen:
+            index = next(i for i, (key, _label) in enumerate(self.options) if key == self.hovered)
+            x1 = inner + index * (cell + inner)
+            canvas_surface(canvas, x1, top + inner, x1 + cell, top + self.height - inner, max(2, radius - inner),
+                           skin.mix(p["fg"], track, .07) if p.get("skin") else p.get("hover", track), p,
+                           tags=("hover",))
+        if thumb is not None:
+            x1 = inner + thumb * (cell + inner)
+            canvas_surface(canvas, x1, top + inner, x1 + cell, top + self.height - inner, max(2, radius - inner),
+                           p.get("seg_fill", skin.LAVENDER), p, tags=("thumb",))
         for index, (key, label) in enumerate(self.options):
             x1 = inner + index * (cell + inner)
-            selected = key == chosen
-            if selected:
-                _round_rect(canvas, x1, top + inner, x1 + cell, top + self.height - inner, 9,
-                            fill=p.get("seg_fill", skin.LAVENDER), outline="")
-            ink = p.get("seg_ink", skin.LIME_INK) if selected else p["muted"]
+            # Ink flips to the thumb's plum once the thumb covers most of this cell.
+            under = thumb is not None and abs(thumb - index) < .5
+            ink = p.get("seg_ink", skin.LIME_INK) if under else (p["fg"] if key == self.hovered else p["muted"])
             canvas.create_text(x1 + cell / 2, top + self.height / 2, text=label, font=self.font, fill=ink)
             self.hits.append((x1, x1 + cell + inner, key))
