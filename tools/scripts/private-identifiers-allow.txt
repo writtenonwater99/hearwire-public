@@ -1,0 +1,9 @@
+# Legitimate hits that check-private-identifiers.sh does not report, one per line:
+#   PATH REGEX
+# A hit is skipped only when it is in PATH and its flagged text matches REGEX (case is ignored),
+# so a later, different hit in the same file is still reported. Say why on the line above.
+
+# A URL with a user name and password, used to prove the update feed refuses it.
+tests/test_app_updates.py ^pass@hearwire\.com$
+# A made-up checkout on another drive, used to prove hook commands quote Windows paths.
+tests/test_product.py e:(\\|/)+apps$

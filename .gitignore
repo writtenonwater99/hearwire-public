@@ -19,7 +19,7 @@ barge-turn
 check.py
 .pytest_cache/
 glossary.local.json
-!samples/*.wav
+!tools/samples/*.wav
 !desktop/windows/mix_preview_voice.wav
 
 # voice input (listener.py)

@@ -2,9 +2,9 @@
 
 This checklist tests the one-prompt and manual install flows on clean Windows, macOS, Linux, and WSL machines.
 
-For a private release with English speech included, run `python scripts/bundle_speech.py --source <installed-checkout> --release-dir <app-staging-directory>` before packaging the app. Use a checkout with the verified Bella voice and Kokoro fallback installed. The command copies the pinned Pocket playback weights, tokenizer, Bella state and fallback files into the release. Include the usual checked-in voice catalog and third-party notices. The installer verifies the bundled assets. On a clean profile, render Bella with an empty Hugging Face cache and network access blocked. The platform installer still supplies the Python runtime and the dependencies in `uv.lock`.
+For a private release with English speech included, run `python tools/scripts/bundle_speech.py --source <installed-checkout> --release-dir <app-staging-directory>` before packaging the app. Use a checkout with the verified Bella voice and Kokoro fallback installed. The command copies the pinned Pocket playback weights, tokenizer, Bella state and fallback files into the release. Include the usual checked-in voice catalog and third-party notices. The installer verifies the bundled assets. On a clean profile, render Bella with an empty Hugging Face cache and network access blocked. The platform installer still supplies the Python runtime and the dependencies in `uv.lock`.
 
-- **Automated safe checks (no admin rights, no downloads, no permanent changes):** run `scripts/verify_fresh_install.py` from any checkout.
+- **Automated safe checks (no admin rights, no downloads, no permanent changes):** run `tools/scripts/verify_fresh_install.py` from any checkout.
 - **Manual / clean-machine acceptance rows:** run on a disposable VM snapshot, fresh user account, or disposable WSL distro. Every command that needs admin rights, a login, or accepting terms is marked explicitly — **ask the user before running any of them**.
 
 ---
@@ -13,12 +13,12 @@ For a private release with English speech included, run `python scripts/bundle_s
 
 ```powershell
 # Windows (from the checkout, using an existing virtual environment):
-.venv/Scripts/python.exe scripts/verify_fresh_install.py
+.venv/Scripts/python.exe tools/scripts/verify_fresh_install.py
 ```
 
 ```sh
 # macOS / Linux / WSL:
-.venv/bin/python scripts/verify_fresh_install.py
+.venv/bin/python tools/scripts/verify_fresh_install.py
 ```
 
 What it verifies in a disposable temp directory (touching no real `~/.claude`, `~/.codex`, services, WSL distros, or network):

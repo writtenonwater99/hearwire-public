@@ -256,7 +256,7 @@ def relay_once(counts=None, state=None):
         relay_client.request([*SSH, HOST], "register", metadata, timeout=30)
     else:
         command = remote_command(routing.directory, "register", json.dumps([ME, metadata["name"], metadata["platform"], metadata["form"]]))
-        subprocess.run([*SSH, HOST, command], input=(routing.ROOT / "hub_store.py").read_bytes(),
+        subprocess.run([*SSH, HOST, command], input=(routing.ROOT / "core" / "hub_store.py").read_bytes(),
                        check=True, timeout=30, **_win_run_opts())
     with (tail("tail-events", TAIL, subprocess.PIPE) as p,
           relay_presence(routing.ROOT, stderr_lines(p, [*SSH, HOST]),
@@ -517,7 +517,7 @@ def report_result(result, *, summary=False):
         body = json.dumps(result, ensure_ascii=False).encode("utf-8")[:1_000_000]
         if summary:
             command = remote_command(routing.directory, "relay-summary", json.dumps([ME, result]))
-            subprocess.run([*SSH, HOST, command], input=(routing.ROOT / "hub_store.py").read_bytes(),
+            subprocess.run([*SSH, HOST, command], input=(routing.ROOT / "core" / "hub_store.py").read_bytes(),
                            capture_output=True, check=True, timeout=30, **_win_run_opts())
         else:
             subprocess.run([*SSH, HOST, f"umask 077; cd {quote(routing.directory)} && mkdir -p replies && "
@@ -525,7 +525,7 @@ def report_result(result, *, summary=False):
                            input=body, capture_output=True, timeout=30, **_win_run_opts())
     else:
         subprocess.run([*SSH, HOST, remote_command(routing.directory, "result", json.dumps(result))],
-                       input=(routing.ROOT / "hub_store.py").read_bytes(), capture_output=True, timeout=30, **_win_run_opts())
+                       input=(routing.ROOT / "core" / "hub_store.py").read_bytes(), capture_output=True, timeout=30, **_win_run_opts())
 
 
 def handle_summary(record):

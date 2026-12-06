@@ -7,7 +7,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 [--hub HOST] [--no-hooks | --no-speaker] [--voices-from DIR]
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --uninstall
 $ErrorActionPreference = "Stop"
-. "$PSScriptRoot/install-paths.ps1"
+. "$PSScriptRoot/core/install-paths.ps1"
 Set-Location -LiteralPath $PSScriptRoot
 $py = Join-Path $PSScriptRoot ".venv/Scripts/python.exe"
 $usage = "Usage: install.ps1 [--dry-run] [--uninstall] [--no-hooks] [--no-instructions] [--no-speaker] [--no-app] [--no-stt] [--hub HOST | --hub-serve [--hub-speaker] [--hub-url URL]] [--voices-from DIR] [--app-from FILE]"
@@ -64,7 +64,7 @@ if ($nativeHub -and (!$options.ContainsKey("--hub-serve") -or $uninstall)) {
 if ($options.ContainsKey("--hub-serve")) {
     if ($options.ContainsKey("--hub")) { throw "Choose --hub HOST to join a hub or --hub-serve to host one." }
     if (!$nativeHub) {
-        & "$PSScriptRoot/install-wsl-hub.ps1" @installArgs
+        & "$PSScriptRoot/core/install-wsl-hub.ps1" @installArgs
         exit $LASTEXITCODE
     }
 }
@@ -132,7 +132,7 @@ if ($dry) {
     }
     if (Test-Path $py) {
         Write-Output ".venv: present"
-        & $py -B install_user.py @installArgs
+        & $py -B core/install_user.py @installArgs
         exit $LASTEXITCODE
     }
     if ($uninstall) {
@@ -144,15 +144,15 @@ if ($dry) {
     }
     Write-Output ".venv: would install Python 3.12 and the locked packages for this checkout."
     if ($nativeHub) {
-        & $nativePython -B install_user.py @installArgs
+        & $nativePython -B core/install_user.py @installArgs
         exit $LASTEXITCODE
     }
     # Use an existing interpreter for the same detailed plan as a warm install. Avoid Store aliases.
     $available = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($available -and $available.Source -notlike '*\Microsoft\WindowsApps\*' -and (Test-Path -LiteralPath "install_user.py")) {
+    if ($available -and $available.Source -notlike '*\Microsoft\WindowsApps\*' -and (Test-Path -LiteralPath "core/install_user.py")) {
         & $available.Source -I -B -c "import sys; sys.exit(sys.version_info < (3, 12))"
         if ($LASTEXITCODE -eq 0) {
-            & $available.Source -B install_user.py @installArgs
+            & $available.Source -B core/install_user.py @installArgs
             exit $LASTEXITCODE
         }
     }
@@ -192,10 +192,10 @@ if ($dry) {
 if ($uninstall -and -not (Test-Path -LiteralPath $py)) {
     $interpreter = $null
     if (Get-Command py.exe -ErrorAction SilentlyContinue) {
-        & py.exe -3 -B install_user.py @installArgs
+        & py.exe -3 -B core/install_user.py @installArgs
         $rc = $LASTEXITCODE
-        if (-not $rc -and (Test-Path -LiteralPath "desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
-            & py.exe -3 -B desktop_install.py --uninstall @installArgs
+        if (-not $rc -and (Test-Path -LiteralPath "core/desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
+            & py.exe -3 -B core/desktop_install.py --uninstall @installArgs
         }
         exit $rc
     }
@@ -212,10 +212,10 @@ if ($uninstall -and -not (Test-Path -LiteralPath $py)) {
     if (-not $interpreter) {
         throw "Python was not found. With uv on PATH, run: uv python install 3.12. Then rerun this command with --uninstall."
     }
-    & $interpreter -B install_user.py @installArgs
+    & $interpreter -B core/install_user.py @installArgs
     $rc = $LASTEXITCODE
-    if (-not $rc -and (Test-Path -LiteralPath "desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
-        & $interpreter -B desktop_install.py --uninstall @installArgs
+    if (-not $rc -and (Test-Path -LiteralPath "core/desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
+        & $interpreter -B core/desktop_install.py --uninstall @installArgs
     }
     exit $rc
 }
@@ -232,12 +232,12 @@ if (-not $uninstall) {
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
     }
-    & $interpreter -B install_user.py --check-options @installArgs
+    & $interpreter -B core/install_user.py --check-options @installArgs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     if ($nativeHub) {
-        & $interpreter -I -B windows_acl.py --repair $PSScriptRoot
+        & $interpreter -I -B core/windows_acl.py --repair $PSScriptRoot
     } else {
-        & $interpreter -I -B windows_acl.py --repair $PSScriptRoot "$HOME/.hearwire"
+        & $interpreter -I -B core/windows_acl.py --repair $PSScriptRoot "$HOME/.hearwire"
     }
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     if (-not (Test-Path -LiteralPath $py)) {
@@ -255,19 +255,19 @@ if (-not $uninstall) {
         uv sync --locked --inexact --no-default-groups --group install --no-build-isolation --link-mode copy
     }
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    if ((Test-Path -LiteralPath "desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
+    if ((Test-Path -LiteralPath "core/desktop_install.py") -and -not $env:HW_MATRIX_CHECKOUT) {
         & $py -B -c "import desktop_install, pathlib; desktop_install.ensure_windows_cli_wrappers(pathlib.Path('.'))"
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
     }
 }
-& $py -B install_user.py @installArgs
+& $py -B core/install_user.py @installArgs
 $rc = $LASTEXITCODE
 if ($rc) { exit $rc }
-if ((Test-Path -LiteralPath "desktop_install.py") -and -not $dry -and -not $env:HW_MATRIX_CHECKOUT) {
+if ((Test-Path -LiteralPath "core/desktop_install.py") -and -not $dry -and -not $env:HW_MATRIX_CHECKOUT) {
     if ($uninstall) {
-        & $py -B desktop_install.py --uninstall @installArgs
+        & $py -B core/desktop_install.py --uninstall @installArgs
     } else {
-        & $py -B desktop_install.py --post-install @installArgs
+        & $py -B core/desktop_install.py --post-install @installArgs
     }
     exit $LASTEXITCODE
 }

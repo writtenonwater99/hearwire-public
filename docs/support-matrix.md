@@ -84,7 +84,7 @@ For an unsupported desktop, a supported machine can play events. A generic tool 
 From a committed checkout with Git, CPython 3.12 and uv, use:
 
 ```text
-python scripts/install_matrix.py --report install-matrix.json
+python tools/scripts/install_matrix.py --report install-matrix.json
 ```
 
 The harness uses a bundle generated from committed `HEAD`. Pass `--bundle PATH` to use an existing local bundle. It starts with a fresh home and fresh dependency and model caches. Use `--uv-cache`, `--model-cache` and `--offline` for a repeat with seeded caches. `--unicode-checkout` also puts non-ASCII characters in the checkout path. The JSON report includes per-step times, model file bytes, compressed wheel payload sizes where the lock records them, unpacked cache footprint, captured PCM size and doctor reports. Protocol overhead and failed/retried transfers are excluded from the wheel payload sum.

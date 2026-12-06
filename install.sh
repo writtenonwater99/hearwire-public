@@ -161,7 +161,7 @@ if [ "$dry" = 0 ] && [ "$hub_serve" = 0 ] && grep -qi microsoft /proc/sys/kernel
     case "$(pwd -P)" in /mnt/[a-zA-Z]/*) ;; *) echo "Run this installer from $winroot" >&2; exit 1 ;; esac
     [ "$(pwd -P)" -ef "$winroot" ] || { echo "Run this installer from $winroot" >&2; exit 1; }
     command -v python3 >/dev/null || { echo 'WSL relay requires python3. Ask before installing it with sudo.' >&2; exit 1; }
-    exec python3 -B install_user.py --wsl "$@"
+    exec python3 -B core/install_user.py --wsl "$@"
   fi
   [ "$agent_only" = 1 ] || echo "WSL standalone: using Linux audio through WSLg (PULSE_SERVER=${PULSE_SERVER:-unset})."
 fi
@@ -217,11 +217,11 @@ if [ "$dry" = 1 ] || [ "$uninstall" = 1 ]; then
     fi
   fi
   if [ -n "$py" ]; then
-    if [ "$dry" = 1 ] || [ ! -f desktop_install.py ] || [ -n "${HW_MATRIX_CHECKOUT:-}" ]; then
-      exec "$py" -B install_user.py "$@"
+    if [ "$dry" = 1 ] || [ ! -f core/desktop_install.py ] || [ -n "${HW_MATRIX_CHECKOUT:-}" ]; then
+      exec "$py" -B core/install_user.py "$@"
     fi
-    "$py" -B install_user.py "$@"
-    exec "$py" -B desktop_install.py --uninstall "$@"
+    "$py" -B core/install_user.py "$@"
+    exec "$py" -B core/desktop_install.py --uninstall "$@"
   fi
   if [ "$dry" = 1 ]; then
     echo "Dry run ($kernel, without Python): nothing is changed."
@@ -264,14 +264,14 @@ fi
 
 command -v uv >/dev/null || { printf '%s\n' "$uv_help" >&2; exit 1; }
 if [ -n "$py" ]; then
-  "$py" -B install_user.py --check-options "$@"
+  "$py" -B core/install_user.py --check-options "$@"
 fi
 if [ ! -x .venv/bin/python ] && ! uv venv --python 3.12 .venv; then
   echo 'Could not create the Python 3.12 environment. See the uv error above. If Python 3.12 is missing, run: uv python install 3.12' >&2
   exit 1
 fi
 if [ -z "$py" ]; then
-  .venv/bin/python -B install_user.py --check-options "$@"
+  .venv/bin/python -B core/install_user.py --check-options "$@"
 fi
 uv sync --locked --inexact --only-group install --no-build
 if [ "$no_stt" = 0 ] && { [ "$hub_serve" = 1 ] || [ "$agent_only" = 0 ]; }; then
@@ -284,8 +284,8 @@ if [ "$no_stt" = 0 ] && { [ "$hub_serve" = 1 ] || [ "$agent_only" = 0 ]; }; then
 else
   uv sync --locked --inexact --no-default-groups --group install --no-build-isolation
 fi
-if [ ! -f desktop_install.py ] || [ -n "${HW_MATRIX_CHECKOUT:-}" ]; then
-  exec .venv/bin/python -B install_user.py "$@"
+if [ ! -f core/desktop_install.py ] || [ -n "${HW_MATRIX_CHECKOUT:-}" ]; then
+  exec .venv/bin/python -B core/install_user.py "$@"
 fi
-.venv/bin/python -B install_user.py "$@"
-exec .venv/bin/python -B desktop_install.py --post-install "$@"
+.venv/bin/python -B core/install_user.py "$@"
+exec .venv/bin/python -B core/desktop_install.py --post-install "$@"

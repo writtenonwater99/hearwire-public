@@ -11,8 +11,9 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _path in (str(ROOT), str(ROOT / "core")):   # the checkout's Python modules live in core/
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 import approval_protocol as wire
 from hook_storage import APPROVAL_NOTICES
 

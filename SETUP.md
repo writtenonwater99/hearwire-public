@@ -108,7 +108,7 @@ The origin checks T3's live pending state or matching terminal lifecycle events 
 
 `hearwire doctor` shows the configured mode. Update the hooks on each machine that runs agents, and review new Codex entries in `/hooks` on that machine. An older origin announces requests immediately. An older speaker may use generic wording for reminders it receives.
 
-When a local T3 grant is configured, Hearwire checks the loopback server's process identity before sending it. See [the platform checks](SECURITY.md#local-t3-server-identity) for Windows, Linux and macOS.
+When a local T3 grant is configured, Hearwire checks the loopback server's process identity before sending it. See [the platform checks](.github/SECURITY.md#local-t3-server-identity) for Windows, Linux and macOS.
 
 For a multi-machine setup, restrict the SSH relay keys before trusting secondary machines with access. Until lock-down, a relay's SSH key can run shell commands as the hub user and read or write the shared command and playback spool. The steps below create keys, edit SSH authorization and restart relays. Ask before doing so, and defer remote setup if declined.
 

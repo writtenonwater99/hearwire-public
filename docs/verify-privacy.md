@@ -76,7 +76,7 @@ Expected result:
 1. **Test suite + temporary hub (zero changes to your real setup):**
    Run the included verification script from the checkout:
    ```sh
-   .venv/bin/python scripts/verify_fresh_install.py          # macOS / Linux / WSL
+   .venv/bin/python tools/scripts/verify_fresh_install.py          # macOS / Linux / WSL
    .venv\Scripts\python.exe scripts\verify_fresh_install.py  # Windows
    ```
    It runs a live temporary hub inside a disposable folder with `HTTP_PROXY`/`HTTPS_PROXY` pointed at a local trap socket and a Python `sys.addaudithook` monitor, and fails if any non-loopback DNS lookup, socket connect, or proxy hit occurs.

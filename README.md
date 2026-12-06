@@ -11,10 +11,19 @@
 
 <p align="center">
   <a href="https://hearwire.com">Website</a> ·
+  <a href="https://hearwire.com/#customize">Live Interactive Demo</a> ·
   <a href="#install-with-one-prompt">Install</a> ·
   <a href="#apps">Apps</a> ·
   <a href="SETUP.md">Setup guide</a> ·
   <a href="docs/verify-privacy.md">Privacy</a>
+</p>
+
+<p align="center">
+  <a href="https://hearwire.com/#customize">
+    <img src="docs/media/hearwire-showcase.gif" width="840" alt="Hearwire live customization showcase across Mac, Windows, and iPhone Dynamic Island">
+  </a>
+  <br>
+  <sub>Frosted Dark, Frosted Light &amp; Clear Glass · Portrait, Text only &amp; Pill strip · Mac, Windows, Linux &amp; iPhone Dynamic Island — <a href="https://hearwire.com/#customize">try it live at hearwire.com</a></sub>
 </p>
 
 Hearwire reads AI coding agents’ replies and permission alerts aloud. It synthesizes speech locally on your CPU and can route it to another machine you control through an optional shared hub.
@@ -107,11 +116,11 @@ On a test Windows PC, the paired tray used under 0.003% of one logical CPU at id
 
 The iPhone app and the Mac menu-bar app are built in a separate project. See [Apps](#apps) for how to get them.
 
-In the Windows playback benchmark, every job survived the 20-line enqueue bursts, hooks skipped locked SQLite reads instead of waiting for the lock, and the idle speaker used under 1% of one logical CPU. See the [offline performance harness](perf/README.md).
+In the Windows playback benchmark, every job survived the 20-line enqueue bursts, hooks skipped locked SQLite reads instead of waiting for the lock, and the idle speaker used under 1% of one logical CPU. See the [offline performance harness](tools/perf/README.md).
 
 ## Voice drafts and experimental desktop wake
 
-Voice input creates drafts by default. Local tmux dictation types the text for you to review and submit with Enter. Hub voice messages from a phone, desktop app, or wake listener wait for you to send them. The text classifier adds an advisory confirmation step when it flags wording. The coding agent’s permissions and your own confirmation govern what can run. See the [classifier evaluation](SECURITY.md#talk-back-and-dictation).
+Voice input creates drafts by default. Local tmux dictation types the text for you to review and submit with Enter. Hub voice messages from a phone, desktop app, or wake listener wait for you to send them. The text classifier adds an advisory confirmation step when it flags wording. The coding agent’s permissions and your own confirmation govern what can run. See the [classifier evaluation](.github/SECURITY.md#talk-back-and-dictation).
 
 Experimental “Hey Bella” is off by default. It can run on a standalone desktop, a hub machine, or a hub client. Enable it locally from the Windows tray or with `hearwire wake on`, then use the tray or run `hearwire wake run` in a terminal. Say “Hey Bella, tell Codex to run the tests” in one breath, or pause for the listening tone. Recognition stays on the listening device. A hub client sends command text through its configured connection. Use `hearwire wake status` to check the microphone, and turn it off with the tray switch, `hearwire wake off`, or “stop listening” after the wake name.
 
@@ -127,10 +136,10 @@ Cloud summaries are off by default. If you opt in, eligible reply excerpts go to
 
 Use the same installer with `--uninstall`. On Windows, add `--hub-serve` to uninstall a Windows-hosted WSL hub. Uninstall removes Hearwire’s hooks and services and keeps the checkout, local configuration, model downloads and backups.
 
-Run `hearwire doctor --json` for troubleshooting. Review its output for private information before sharing it in a [bug or setup issue](https://github.com/writtenonwater99/hearwire-public/issues/new/choose). Email security reports to hello@hearwire.com (see [SECURITY.md](SECURITY.md)). For anything else, write to hello@hearwire.com.
+Run `hearwire doctor --json` for troubleshooting. Review its output for private information before sharing it in a [bug or setup issue](https://github.com/writtenonwater99/hearwire-public/issues/new/choose). Email security reports to hello@hearwire.com (see [SECURITY.md](.github/SECURITY.md)). For anything else, write to hello@hearwire.com.
 
 ## Reference and license
 
-The [command and configuration reference](docs/reference.md) covers voice settings, events, routing and troubleshooting. See [CONTRIBUTING.md](CONTRIBUTING.md) for development and [CHANGELOG.md](CHANGELOG.md) for release notes.
+The [command and configuration reference](docs/reference.md) covers voice settings, events, routing and troubleshooting. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for development and [CHANGELOG.md](docs/CHANGELOG.md) for release notes.
 
-Hearwire is free to use and you can adapt it to your own needs under [FSL-1.1-ALv2](LICENSE). The product and name stay Hearwire. See the [trademark policy](TRADEMARKS.md) for naming and branding and [third-party notices](THIRD_PARTY.md) for upstream licenses.
+Hearwire is free to use and you can adapt it to your own needs under [FSL-1.1-ALv2](LICENSE). The product and name stay Hearwire. See the [trademark policy](docs/TRADEMARKS.md) for naming and branding and [third-party notices](docs/THIRD_PARTY.md) for upstream licenses.

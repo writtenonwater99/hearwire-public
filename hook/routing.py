@@ -14,6 +14,8 @@ import sys
 from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "core") not in sys.path:   # the checkout's Python modules live in core/
+    sys.path.insert(0, str(ROOT / "core"))
 local = Path(os.environ.get("HEARWIRE_CONFIG") or ROOT / "config.local.json")   # override: tests
 HOST_RE = re.compile(r"[A-Za-z0-9_][\w.@-]*", re.ASCII)
 DEVICE_RE = re.compile(r"[\w][\w.-]*", re.ASCII)
