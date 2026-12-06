@@ -48,10 +48,10 @@ The apps are optional remotes for a Hearwire install. Each one shows what Bella 
 
 <table>
   <tr>
-    <td align="center" width="25%"><img src="docs/media/iphone.webp" height="300" alt="iPhone home screen: Bella speaking, with the current caption highlighted"></td>
-    <td align="center" width="25%"><img src="docs/media/mac.webp" height="300" alt="Mac menu-bar panel: Bella speaking, with the speaker list, Mute, Skip and Tap to talk"></td>
-    <td align="center" width="25%"><img src="docs/media/windows.webp" height="300" alt="Windows tray: Bella speaking, with the speaker list, Mute, Skip and Tap to talk"></td>
-    <td align="center" width="25%"><img src="docs/media/terminal.png" height="300" alt="Terminal listing speakers, switching speaker and muting playback"></td>
+    <td align="center" width="25%"><img src="docs/media/iphone.webp" height="300" alt="iPhone Lock Screen and Dynamic Island: Bella speaking with live inbox sections and quick controls"></td>
+    <td align="center" width="25%"><img src="docs/media/mac.webp" height="300" alt="Mac menu-bar panel in Frosted Dark: clean portrait, real brand icons, Mute and Skip, smooth wave and live captions"></td>
+    <td align="center" width="25%"><img src="docs/media/windows.webp" height="300" alt="Windows tray panel in Frosted Dark: clean portrait, real brand icons, Mute and Skip, smooth wave and live captions"></td>
+    <td align="center" width="25%"><img src="docs/media/terminal.png" height="300" alt="Terminal running an AI coding agent while Hearwire speaks the reply locally"></td>
   </tr>
   <tr>
     <td align="center" valign="top"><b>iPhone</b><br>Hear replies, read captions and answer approval requests away from your desk.<br><br><a href="https://apps.apple.com/us/app/hearwire/id6839353049"><b>Download on the App Store</b></a><br><sub>Reaches your hub over your own Tailscale network.</sub></td>
