@@ -218,6 +218,52 @@ def inbox_preview(tray, body, model):
     return preview
 # A microphone that opens sooner goes straight to Listening; the face's pose is the instant feedback.
 PREPARING_AFTER = .35
+# Placeholder words that are never a thread title (the heading stays blank instead).
+IDLE_WORDS = frozenset({"ready"})
+
+
+def thread_title(value):
+    """A routed thread title, or "" when it is only an idle placeholder word."""
+    value = (value or "").strip()
+    return "" if value.lower() in IDLE_WORDS else value
+
+
+def set_badge(theme, label, photo):
+    """Show a brand or OS PNG in a hero label. On clear glass the icon is layered with its own
+    alpha, so its antialiased edge never blends into a dark matte (no black fringe)."""
+    label.badge_photo = photo
+    refresh = getattr(label, "badge_refresh", None)
+    if refresh is None and photo is not None and hasattr(theme, "glass_text_active"):
+        from base64 import b64decode
+        from io import BytesIO
+        from PIL import Image
+        from .glass_ink import watch_control_art
+
+        art = {}
+
+        def resolve():
+            current = getattr(label, "badge_photo", None)
+            if current is None:
+                return None
+            name = str(current)
+            if name not in art:
+                try:
+                    data = label.tk.call(name, "data", "-format", "png")
+                    image = Image.open(BytesIO(data if isinstance(data, bytes) else b64decode(data)))
+                except Exception:
+                    return None
+                art.clear()
+                art[name] = image.convert("RGBA")
+            return art[name]
+
+        label.configure(image=photo)
+        label.badge_refresh = watch_control_art(
+            theme, label, resolve, lambda: label.configure(image=getattr(label, "badge_photo", None) or ""))
+        return
+    if refresh is not None and theme.glass_text_active():
+        refresh()
+    else:
+        label.configure(image=photo or "")
 
 
 def recipient_line(model, displayed=None):
@@ -246,7 +292,7 @@ def os_device_name(model, selected=""):
 
 
 class PlaybackHeading:
-    portrait_dip = 68
+    portrait_dip = 60
     compact_portrait_dip = 74
 
     def __init__(self, tray, body, model, *, compact=False):
@@ -262,6 +308,9 @@ class PlaybackHeading:
         px = self.theme.px
         self.surface = ttk.Frame(body)
         self.surface.pack(fill="x")
+        # What sits beneath the hero row (the full-width wave, or the row itself): the layout
+        # switcher, output notes and capture actions all follow it.
+        self.anchor = self.surface
         self.surface.bind("<Destroy>", lambda _event: self.cancel_cue_timer(), add="+")
         if self.compact:
             # The grip owns window movement; the face stays a pure Talk target.
@@ -296,8 +345,8 @@ class PlaybackHeading:
         if self.compact:
             self.place_face()
         elif self.face is not None:
-            # Centred against the title / wave / detail stack, so neither hangs below the other.
-            self.face.canvas.pack(side="left", anchor="w", padx=(0, px(6)))
+            # Centred against the eyebrow / title / icon stack beside it (Mac Build 46 hero).
+            self.face.canvas.pack(side="left", anchor="w", padx=(0, px(10)))
             self.face.host(self.portrait)
         else:
             self.portrait.pack(side="left", anchor="w", padx=(0, px(10)))
@@ -311,35 +360,24 @@ class PlaybackHeading:
             self.tools.pack(side="right")
             self.signal_area = ttk.Frame(self.tag)
             self.signal_area.pack(side="left", fill="both", expand=True)
-        self.status = caption(self.theme, self.signal_area, size=12, bold=True, ink="muted")
+        self.status = caption(self.theme, self.signal_area, size=11 if not compact else 12, bold=compact,
+                              ink="muted")
         self.status.pack(side="left")
         if not self.compact:
-            # A fixed status line: the live waveform mark appearing beside it never nudges the title.
-            spec = self.theme.text_font(12, strong=True)
+            # A fixed eyebrow line: the live waveform mark appearing beside it never nudges the title.
+            spec = self.theme.text_font(11)
             status_h = self.theme.pixel_font(spec).metrics("linespace") if hasattr(self.theme, "pixel_font") else px(16)
             self.tag.configure(height=max(status_h, px(16)))
             self.tag.pack_propagate(False)
         self.title_row = ttk.Frame(text)
-        self.title_row.pack(fill="x", pady=(px(2), 0))
+        self.title_row.pack(fill="x", pady=(px(1), 0))
+        title_font = self.theme.playback_title_font if compact else self.theme.hero_title_font
         if not compact:
-            # Reserve a title line even when Ready has no thread heading.
-            self.title_row.configure(height=self.theme.playback_title_font.metrics("linespace"))
+            # Reserve the bold thread-title line beside the portrait.
+            self.title_row.configure(height=title_font.metrics("linespace"))
             self.title_row.pack_propagate(False)
-        self.title = caption(self.theme, self.title_row, font=self.theme.playback_title_font, anchor="w")
+        self.title = caption(self.theme, self.title_row, font=title_font, anchor="w")
         self.title.pack(side="left")
-        self.wave = None
-        if not compact:
-            from .hero import WaveRibbon
-            from .portrait import EYE_STEPS
-
-            # A smooth ribbon in the theme's wave colour, where the bars used to sit.
-            # A fixed-height row: speech swells the ribbon inside it, never the layout around it.
-            # It spans the whole text column (its width is only the minimum) and follows it on resize.
-            self.wave = WaveRibbon(text, self.theme.hero_colors, width=px(80), height=px(WAVE_ROW),
-                                   line_width=max(2, px(2)), motion=hero_motion(self.theme),
-                                   level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
-            self.wave_pady = (px(4), px(4))
-            self.wave.canvas.pack(fill="x", expand=True, pady=self.wave_pady)
         line = ttk.Frame(text)
         line.pack(fill="x", pady=(px(1), 0))
         if not compact:
@@ -359,14 +397,28 @@ class PlaybackHeading:
         self.title_row.bind("<Configure>", lambda _event: self.update_text())
         if not self.compact:
             self.destination = ""
-            recipient_row = ttk.Frame(text, width=px(252), height=self.theme.meta_font.metrics("linespace") + 2 * px(1))
-            recipient_row.pack(fill="x", pady=(px(3), 0))
+            # Shown only while it names a destination (talking or transcribing), so an idle hero
+            # is just the eyebrow, title and icon row beside the portrait.
+            recipient_row = self.recipient_row = ttk.Frame(
+                text, width=px(252), height=self.theme.meta_font.metrics("linespace") + 2 * px(1))
             recipient_row.pack_propagate(False)
             self.recipient = caption(self.theme, recipient_row, ink="muted", anchor="w", height=1)
             self.recipient.pack(fill="both", expand=True)
             self.recipient.bind("<Configure>", lambda event: self.fit_recipient(event.width), add="+")
             self.hint = caption(self.theme, self.tag, ink="muted", takefocus=False)
             self.hint.pack(side="right")
+            from .hero import WaveRibbon
+            from .portrait import EYE_STEPS
+
+            # Mac Build 46: a smooth full-width ribbon in the theme's wave colour beneath the hero
+            # row, on the same 16 px margins as the captions. A fixed-height row: speech swells the
+            # ribbon inside it, never the layout around it; it follows the panel width on resize.
+            self.wave = WaveRibbon(body, self.theme.hero_colors, width=px(80), height=px(WAVE_ROW),
+                                   line_width=max(2, px(2)), motion=hero_motion(self.theme),
+                                   level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
+            self.wave_pady = (px(8), 0)
+            self.wave.canvas.pack(fill="x", after=self.surface, pady=self.wave_pady)
+            self.anchor = self.wave.canvas
             self.capture_actions = ttk.Frame(body)
             self.capture_prompt = caption(self.theme, self.capture_actions, bold=True)
             self.capture_prompt.pack(side="left")
@@ -378,6 +430,8 @@ class PlaybackHeading:
             if not getattr(tray, "pinned", False):
                 # Nothing sits below a pinned panel's heading, so it ends without a closing rule.
                 self.theme.rule(body, pady=(px(12), px(10)))
+        else:
+            self.wave = None
         self.paint_talk(model)
         if self.compact:
             if not self.portrait.instate(["disabled"]):
@@ -386,24 +440,17 @@ class PlaybackHeading:
     collapsed = False
 
     def collapse_idle(self, blank):
-        """Idle and connected has no status or title: fold those two empty lines away and split
-        their height above and below the wave, so the wave and icons sit centred against the
-        portrait with no dead band on top, and the heading keeps exactly the same height."""
-        wave = getattr(self, "wave", None)
-        if wave is None or blank == self.collapsed:
+        """No thread has ever been routed: fold the empty eyebrow and title lines away, so the
+        icon row sits centred against the portrait with no dead band above it."""
+        if self.compact or blank == self.collapsed:
             return
         self.collapsed = blank
-        px = self.theme.px
-        top, bottom = self.wave_pady
         if blank:
-            gap = int(self.tag.cget("height")) + int(self.title_row.cget("height")) + px(2)
             self.tag.pack_forget()
             self.title_row.pack_forget()
-            wave.canvas.pack_configure(pady=(top + gap // 2, bottom + gap - gap // 2))
         else:
-            self.tag.pack(fill="x", before=wave.canvas)
-            self.title_row.pack(fill="x", pady=(px(2), 0), before=wave.canvas)
-            wave.canvas.pack_configure(pady=(top, bottom))
+            self.tag.pack(fill="x", before=self.control_row)
+            self.title_row.pack(fill="x", pady=(self.theme.px(1), 0), before=self.control_row)
 
     def place_face(self):
         column = self.theme.px((COMPACT_COLUMN_DIP if self.show_portrait else COMPACT_MIC_COLUMN_DIP)[1])
@@ -418,6 +465,12 @@ class PlaybackHeading:
 
     def fit_recipient(self, width):
         theme = self.theme
+        row = getattr(self, "recipient_row", None)
+        if row is not None:
+            if self.destination and not row.winfo_manager():
+                row.pack(fill="x", pady=(theme.px(3), 0))
+            elif not self.destination and row.winfo_manager():
+                row.pack_forget()
         dip = width * 96 // theme.dpi if width > 1 else 252
         named_label(theme, self.recipient, theme.trim(self.destination, dip, theme.meta_font), self.destination)
 
@@ -441,7 +494,7 @@ class PlaybackHeading:
             if active or model["transcribing"]:
                 self.destination = recipient_line(model)
                 self.fit_recipient(self.recipient.winfo_width())
-                self.capture_actions.pack(fill="x", after=self.surface, pady=(self.theme.px(3), 0))
+                self.capture_actions.pack(fill="x", after=self.anchor, pady=(self.theme.px(3), 0))
                 self.capture_prompt.configure(text="Tap to stop and review" if model["mic"] else "")
                 if model["mic"] and "elapsed" in model:
                     self.tray.update_elapsed(model["elapsed"])
@@ -550,14 +603,14 @@ class PlaybackHeading:
             status, title = "Audio output", "Speaker muted"
         elif displayed:
             status = ("Thinking" if getattr(displayed, "opening", False) else "Now speaking") if speaking else "Last spoken"
-            title = plain(displayed.title, 160).strip() or "Voice playback"
+            title = thread_title(plain(displayed.title, 160)) or "Voice playback"
             agent = plain(displayed.agent, 48).strip()
             brand_agent = agent
             os_origin = getattr(displayed, "origin", "") or getattr(self.tray.controller, "device", "")
             os_name = os_device_name(model, selected)
             detail = ""
         elif speaking:
-            status, title = "Now speaking", model.get("routed_title") or "Voice playback"
+            status, title = "Now speaking", thread_title(model.get("routed_title")) or "Voice playback"
             brand_agent = model.get("heading_agent") or ""
             brand_model = model.get("heading_model") or ""
             os_origin = model.get("heading_origin") or model.get("speaker_id") or ""
@@ -570,12 +623,14 @@ class PlaybackHeading:
             brand_model = model.get("heading_model") or ""
             os_origin = model.get("heading_origin") or model.get("speaker_id") or ""
             os_name = os_device_name(model, selected)
+            routed = thread_title(model.get("routed_title"))
             if selected and not self.compact:
-                # Idle and connected: no status word; the portrait, wave and icons say it.
-                status, title = "", ""
+                # Idle and connected: the last routed thread stays named beside the portrait;
+                # only with no thread ever routed is the heading blank.
+                status, title = ("Last routed", routed) if routed else ("", "")
             elif selected and self.compact:
                 status = ""
-                title = model.get("routed_title") or f"Speaking on {selected}"
+                title = routed or f"Speaking on {selected}"
         if not self.compact:
             self.collapse_idle(not status and not title)
         if preparing and waited < PREPARING_AFTER:
@@ -602,24 +657,25 @@ class PlaybackHeading:
             badge_img = brand_photo(theme, brand_agent, brand_model, size=13) if (show_badges and (brand_agent or brand_model)) else None
             dev_img = os_photo(theme, name=os_name, origin=os_origin, size=13) if (show_badges and (os_name or os_origin)) else None
             if dev_img is not None:
-                self.os_badge.configure(image=dev_img)
+                set_badge(theme, self.os_badge, dev_img)
                 if not self.os_badge.winfo_manager():
                     self.os_badge.pack(side="left", padx=(0, theme.px(5)), before=self.detail)
             elif self.os_badge.winfo_manager():
-                self.os_badge.configure(image="")
+                set_badge(theme, self.os_badge, None)
                 self.os_badge.pack_forget()
             if badge_img is not None:
-                self.brand_badge.configure(image=badge_img)
+                set_badge(theme, self.brand_badge, badge_img)
                 before_target = self.os_badge if self.os_badge.winfo_manager() else self.detail
                 self.brand_badge.pack_forget()
                 self.brand_badge.pack(side="left", padx=(0, theme.px(4 if dev_img is not None else 5)), before=before_target)
             elif self.brand_badge.winfo_manager():
-                self.brand_badge.configure(image="")
+                set_badge(theme, self.brand_badge, None)
                 self.brand_badge.pack_forget()
         self.status.configure(foreground=theme.colors["signal_ink" if speaking else "muted"])
         named_label(theme, self.status, status)
         for widget, row, value, font, fallback in (
-                (self.title, self.title_row, title, theme.playback_title_font, 294),
+                (self.title, self.title_row, title,
+                 theme.playback_title_font if self.compact else theme.hero_title_font, 294),
                 (self.detail, self.detail_row, detail, theme.meta_font, 183)):
             width = row.winfo_width()
             width = (width * 96 // theme.dpi) if width > 1 else fallback
@@ -814,7 +870,7 @@ def output_controls(tray, body, model, *, compact=False):
     app, theme = tray.controller, tray.root.theme
     px = theme.px
     playback = PlaybackHeading(tray, body, model, compact=compact)
-    playback.layout_row = None if compact else layout_switcher(tray, body, after=playback.surface)
+    playback.layout_row = None if compact else layout_switcher(tray, body, after=playback.anchor)
     if not compact:
         speaker_note = ttk.Label(body, style="NoteMeta.TLabel", wraplength=px(350))
         mute_note = ttk.Label(body, style="NoteMeta.TLabel", wraplength=px(350))
@@ -868,14 +924,6 @@ def output_controls(tray, body, model, *, compact=False):
                 pass
 
     playback.hover_reveal = pinned_reveal if getattr(tray, "pinned", False) else None
-    if not compact and getattr(tray, "pinned", False):
-        from .hero import Pill
-
-        # A quiet note, not a shouty tag: regular 10 px muted text with gentle spacing.
-        pinned_tag = Pill(actions, theme.hero_colors, "PINNED", fill="bg", ink="muted",
-                          font=theme.text_font(10), pad=(px(6), px(2)), text_hook=glass_hook(theme))
-        pinned_tag.canvas.accessible_name = "Pinned: Mute and Skip stay clickable"
-        pinned_tag.canvas.grid(row=0, column=2, padx=(px(6), 0))
 
     def watch_action(control, name, glyph):
         if theme.icon(glyph, gap=0) is not None:
@@ -963,7 +1011,7 @@ def output_controls(tray, body, model, *, compact=False):
             if not text:
                 widget.pack_forget()
             else:
-                widget.pack(anchor="w", pady=(px(5), 0), after=playback.surface)
+                widget.pack(anchor="w", pady=(px(5), 0), after=playback.anchor)
             if changed and text and not (index == 0 and feedback):
                 tray.announce_output(widget, text)
 
@@ -1365,6 +1413,24 @@ def pinned_debloat(tray, content, playback):
     return hover_reveal
 
 
+def pinned_note(tray, content, *, before):
+    """The pinned panel's bottom bar: one quiet PINNED note on the 16 px margin, nothing else."""
+    from tkinter import ttk
+    from .hero import Pill
+
+    theme = tray.root.theme
+    px = theme.px
+    footer = ttk.Frame(content, padding=(px(PANEL_MARGIN), px(4), px(PANEL_MARGIN), px(8)))
+    footer.pack(side="bottom", fill="x", before=before)
+    # A quiet note, not a shouty tag: regular 10 px muted text with gentle spacing.
+    note = Pill(footer, theme.hero_colors, "PINNED", fill="bg", ink="muted",
+                font=theme.text_font(10), pad=(px(6), px(2)), text_hook=glass_hook(theme))
+    note.canvas.accessible_name = "Pinned: Mute and Skip stay clickable"
+    note.canvas.pack(side="left")
+    content.pinned_note = note
+    return note
+
+
 def size_button(tray, parent, *, compact):
     mode = icon_button(tray, parent, "Compact view" if compact else "Expand view",
                        lambda: tray.set_compact(compact))
@@ -1405,11 +1471,13 @@ def render_header(tray, content, model, *, before=None, home=False):
     theme.prepare_panel()
     px = theme.px
     pinned = bool(getattr(tray, "pinned", False))
-    header = ttk.Frame(content, padding=(px(PANEL_MARGIN), px(10), px(PANEL_MARGIN), px(8)))
+    # A compact top bar (Mac Build 46): about 24 px, so the hero portrait starts near the top.
+    header = ttk.Frame(content, padding=(px(PANEL_MARGIN), px(4), px(PANEL_MARGIN), 0))
     content.header = header
     header.pack(fill="x", **({"before": before} if before is not None else {}))
     header.columnconfigure(1, weight=1)
-    brand = caption(theme, header, "Hearwire", font=theme.text_font(15, strong=True))
+    brand = caption(theme, header, "Hearwire", font=theme.text_font(13, strong=True),
+                    ink="muted" if pinned else "fg")
     brand.grid(row=0, column=0, sticky="w")
     content.header_brand = brand
     if not pinned:
@@ -1676,7 +1744,7 @@ def render(tray, content, model):
                       width=px(width_dip - 2) - px(7), height=1, takefocus=False)
     viewport.pack(side="left", fill="both", expand=True)
     content.output_viewport = viewport
-    body = ttk.Frame(viewport, padding=(px(PANEL_MARGIN), px(8), px(9), px(PANEL_MARGIN)))
+    body = ttk.Frame(viewport, padding=(px(PANEL_MARGIN), px(4), px(PANEL_MARGIN - 7), px(PANEL_MARGIN)))
     content.output_body = body
     body_id = viewport.create_window(0, 0, window=body, anchor="nw", width=px(width_dip - 2) - px(7))
 
@@ -1736,7 +1804,11 @@ def render(tray, content, model):
 
     content.speaker_popup = None
     content.speaker_button = None
-    if not getattr(tray, "pinned", False):
+    content.pinned_note = None
+    if getattr(tray, "pinned", False):
+        if playback is not None:
+            pinned_note(tray, content, before=middle)
+    else:
         footer = ttk.Frame(content, padding=(px(12), px(6), px(12), px(9)))
         # Pack the permanent controls before the elastic body so Tk always allocates their space.
         footer.pack(side="bottom", fill="x", before=middle)
@@ -1828,7 +1900,7 @@ def render(tray, content, model):
                                          lambda: playback.permit_meter() and
                                          playback.model.get("output_pending") != ("mute", True),
                                          playing=playback.caption_playing,
-                                         heading=getattr(playback, "layout_row", None) or playback.surface)
+                                         heading=getattr(playback, "layout_row", None) or playback.anchor)
             layout()
             if content.speaker_popup is not None and content.speaker_popup.winfo_manager():
                 content.speaker_popup.lift()

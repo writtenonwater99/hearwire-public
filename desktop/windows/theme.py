@@ -360,6 +360,8 @@ class Theme:
         self.caption_font = self.pixel_font(self.text_font(12, strong=True))
         self.output_title_font = self.pixel_font(self.text_font(16, strong=True))
         self.playback_title_font = self.pixel_font(self.display_font(23))
+        # The bold thread title beside the hero portrait (Mac Build 46: crisp 15 px, not a display face).
+        self.hero_title_font = self.pixel_font(self.text_font(15, strong=True))
         self.output_status_font = self.pixel_font(self.text_font(11))
         s.configure(".", background=p["bg"], foreground=p["fg"], font=body,
                     fieldbackground=p["bg"], bordercolor=p["border"], focuscolor=p["focus"],

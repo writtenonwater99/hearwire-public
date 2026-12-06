@@ -108,7 +108,7 @@ def text_image(theme, text, font_spec, ink, wrap=0, justify="left", *, smooth=Fa
                 actual["-slant"] == "italic", wrap, justify, ink, edge, 0 if bare else max(1, theme.px(1)), smooth)
 
 
-SHADOW_ALPHA = .35  # A soft lift on clear glass, never a muddy dark emboss.
+SHADOW_ALPHA = .2  # A faint lift on clear glass, never a muddy dark outline around labels.
 
 
 def shadow_image(image, edge, radius):
@@ -238,8 +238,10 @@ def watch_label(theme, widget):
         key = text, spec, ink, wrap, justify, theme.mode, theme.dpi
         if key == cached and active:
             return
+        # Muted labels sit flat on the glass: no dark halo around quiet text.
+        bare = str(ink).lower() == str(theme.colors.get("muted", "")).lower()
         try:
-            result = text_image(theme, text, spec, ink, wrap, justify, smooth=True)
+            result = text_image(theme, text, spec, ink, wrap, justify, smooth=True, bare=bare)
         except (OSError, ValueError, KeyError):
             return
         old_photo, old_blank = photo, blank

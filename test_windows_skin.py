@@ -551,11 +551,32 @@ def test_panel_copy_never_names_the_voice_and_pinned_note_is_quiet():
         assert loud not in heading
     assert '"Tap to stop and review"' in heading and '"Tap to stop"' in heading
     assert captions.PLACEHOLDER_TEXT == "Captions appear here" and captions.PLACEHOLDER_SIZE == 12
-    controls = inspect.getsource(panel.output_controls)
-    assert '"PINNED"' in controls and "theme.text_font(10)" in controls and "mono_font" not in controls
+    # Build 11: the PINNED note lives in the pinned bottom bar, never in the hero icon row.
+    assert '"PINNED"' not in inspect.getsource(panel.output_controls)
+    note = inspect.getsource(panel.pinned_note)
+    assert '"PINNED"' in note and "theme.text_font(10)" in note and "mono_font" not in note
     # A pinned heading ends without a closing rule; the rule itself is one physical pixel.
     assert 'if not getattr(tray, "pinned", False):' in heading
     from pathlib import Path
 
     theme_source = (Path(captions.__file__).with_name("theme.py")).read_text(encoding="utf-8")
     assert 'ttk.Frame(parent, height=1, style="Rule.TFrame")' in theme_source
+
+
+def test_build11_hero_keeps_thread_title_and_puts_the_wave_beneath_it():
+    import inspect
+
+    from desktop.windows import panel
+
+    assert panel.thread_title("  Read Hearwire Project Handoff ") == "Read Hearwire Project Handoff"
+    assert panel.thread_title("Ready") == panel.thread_title(" ready ") == panel.thread_title(None) == ""
+    heading = inspect.getsource(panel.PlaybackHeading)
+    # Idle keeps the last routed thread named beside the portrait.
+    assert '("Last routed", routed)' in heading and "hero_title_font" in heading
+    # The wave is a full-width body row right after the hero row, not inside the text column.
+    assert "WaveRibbon(body," in heading and "after=self.surface" in heading
+    assert "WaveRibbon(text," not in heading
+    assert "after=playback.anchor" in inspect.getsource(panel.output_controls)
+    # A compact top bar so the portrait starts near the top.
+    header = inspect.getsource(panel.render_header)
+    assert "px(10)" not in header and "text_font(15" not in header
