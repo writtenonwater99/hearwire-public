@@ -640,8 +640,9 @@ def install_windows_tray(checkout: Path, *, hub_configured: bool = False, say=sa
         "$s.IconLocation = $env:HW_ICO + ',0'\n"
         "$s.Save()\n"
         "$rk = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'\n"
+        "if (-not (Test-Path -LiteralPath $rk)) { New-Item -Path $rk -Force | Out-Null }\n"
         "$cur = (Get-ItemProperty -LiteralPath $rk -Name 'Hearwire Tray' -ErrorAction SilentlyContinue).'Hearwire Tray'\n"
-        "if ($cur -and $cur.IndexOf($env:HW_LAUNCH, [StringComparison]::OrdinalIgnoreCase) -ge 0) {\n"
+        "if (-not $cur -or $cur.IndexOf($env:HW_LAUNCH, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $cur.IndexOf('Hearwire', [StringComparison]::OrdinalIgnoreCase) -ge 0) {\n"
         "  Set-ItemProperty -LiteralPath $rk -Name 'Hearwire Tray' -Value $env:HW_RUNCMD\n"
         "}\n"
     )

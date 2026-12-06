@@ -87,6 +87,114 @@ COMPACT_MIC_COLUMN_DIP = (44, 96)
 def portrait_shown(tray):
     """Settings → Design → Show Bella portrait (default on)."""
     return getattr(tray.root, "show_portrait", True) is not False
+
+
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "gemini": "Gemini CLI"}
+
+
+def agent_name(agent):
+    agent = plain(agent or "", 48).strip()
+    return AGENT_NAMES.get(agent.lower(), agent)
+
+
+def hero_motion(theme):
+    """Hero rings, waveforms and word captions move only when Windows and Low resource allow it."""
+    return lambda: not getattr(theme, "low_resource", False) and getattr(theme, "mode", "") != "contrast"
+
+
+def glass_hook(theme):
+    """A hero.TextHook that layers glass ink over canvas text while the acrylic is live."""
+    from .glass_ink import canvas_position
+    from .glass_text import text_image
+    from .hero import TextHook
+
+    class GlassHook(TextHook):
+        def __init__(self):
+            super().__init__(self.layer)
+            self.markers = []
+
+        def reset(self, canvas):
+            if hasattr(theme, "_glass_ink"):
+                for owner, marker in self.markers:
+                    if owner is canvas:
+                        theme.glass_ink.clear(canvas, marker)
+            self.markers = [(owner, marker) for owner, marker in self.markers if owner is not canvas]
+
+        def layer(self, canvas, item, text, font, ink):
+            if not theme.glass_text_active():
+                return
+            try:
+                image = text_image(theme, text, font, ink, smooth=True, cache=False)
+            except (OSError, ValueError, KeyError):
+                return
+            x, y = canvas.coords(item)
+            marker = canvas.create_image(x, y, anchor=canvas.itemcget(item, "anchor"))
+            self.markers.append((canvas, marker))
+            theme.glass_ink.set(canvas, marker, image,
+                                lambda bitmap, marker=marker: canvas_position(canvas, marker, bitmap),
+                                lambda visible, item=item: canvas.itemconfigure(
+                                    item, state="hidden" if visible else "normal"))
+
+    return GlassHook()
+
+
+def hero_face(heading, *, compact):
+    """Host the Talk portrait in the voice ring (+ the lime name badge when expanded)."""
+    from .hero import VoiceFace
+
+    theme, model = heading.theme, heading.model
+    heading.portrait.update_idletasks()
+    size = max(heading.portrait.winfo_reqwidth(), heading.portrait.winfo_reqheight())
+    voice = model.get("playback_voice_name") or model.get("default_voice_name") or DEFAULT_VOICE_NAME
+    face = VoiceFace(heading.portrait_column if compact else heading.surface, theme.hero_colors, size=size,
+                     voice=voice, motion=hero_motion(theme), badge=not compact,
+                     badge_font=theme.text_font(11, strong=True), ring_width=max(2, theme.px(2)),
+                     margin=theme.px(5) if compact else None, growth=.08 if compact else None)
+    return face
+
+
+def inbox_preview(tray, body, model):
+    """PINNED & ACTIVE / WORKING / NEEDS YOU beneath a hairline, from the cached thread list.
+
+    Rows open their thread. A first Home after connecting loads the list once in the background."""
+    from .brand_icons import brand_photo
+    from .hero import InboxPreview
+
+    app, theme = tray.controller, tray.root.theme
+    if not model.get("connected") or getattr(tray, "pinned", False) or not hasattr(app, "open_thread"):
+        return None
+    px = theme.px
+    rule = theme.rule(body, pady=(px(8), px(6)))
+    width = px(352)
+
+    def open_row(row):
+        tray._select(lambda: app.open_thread(row["origin"], row["thread"]))
+
+    preview = InboxPreview(body, theme.hero_colors, getattr(app, "thread_recents", None) or (), width=width,
+                           on_open=open_row,
+                           icon_for=lambda row: brand_photo(theme, row.get("agent") or "", row.get("model") or "",
+                                                            size=13),
+                           font=theme.text_font(12), mono_font=theme.mono_font(10),
+                           row_height=px(24), text_hook=glass_hook(theme),
+                           trim=lambda text, room: theme.trim(text, room * 96 // theme.dpi, theme.meta_font))
+    preview.canvas.accessible_name = "Inbox"
+
+    def show(rows):
+        if not preview.canvas.winfo_exists():
+            return
+        visible = preview.update(rows or ())
+        for widget, pady in ((rule, (px(8), px(6))), (preview.canvas, (0, px(2)))):
+            if visible and not widget.winfo_manager():
+                widget.pack(fill="x", anchor="w", pady=pady)
+            elif not visible and widget.winfo_manager():
+                widget.pack_forget()
+
+    show(getattr(app, "thread_recents", None))
+    if (getattr(app, "thread_recents", None) is None and not getattr(app, "smoke", True)
+            and getattr(app, "backend", None) is not None and getattr(app, "reachable", None) is True
+            and getattr(app, "thread_recents_request", None) is None and hasattr(app, "load_thread_recents")):
+        app.load_thread_recents(lambda: show(app.thread_recents))
+    return preview
 # A microphone that opens sooner goes straight to Listening; the face's pose is the instant feedback.
 PREPARING_AFTER = .35
 
@@ -147,8 +255,13 @@ class PlaybackHeading:
             self.portrait_player = MicFace(self.portrait, self.theme, self.compact, model)
             tray.tooltip(self.portrait, "Talk")
         self.portrait_player.show_still()
+        # Portrait layout: the face sits in a pulsing voice ring with the lime name badge.
+        self.face = hero_face(self, compact=self.compact) if self.show_portrait else None
         if self.compact:
             self.place_face()
+        elif self.face is not None:
+            self.face.canvas.pack(side="left", anchor="n", padx=(0, px(6)))
+            self.face.host(self.portrait)
         else:
             self.portrait.pack(side="left", anchor="n", padx=(0, px(10)))
         text = ttk.Frame(self.surface)
@@ -171,6 +284,15 @@ class PlaybackHeading:
             self.title_row.pack_propagate(False)
         self.title = caption(self.theme, self.title_row, font=self.theme.playback_title_font, anchor="w")
         self.title.pack(side="left")
+        self.wave = None
+        if not compact:
+            from .hero import WaveBars
+            from .portrait import EYE_STEPS
+
+            self.wave = WaveBars(text, self.theme.hero_colors, bars=18, height=px(22), bar_width=max(2, px(4)),
+                                 gap=max(1, px(3)), motion=hero_motion(self.theme),
+                                 level=lambda: (self.lights.eye_step / EYE_STEPS) if self.lights is not None else None)
+            self.wave.canvas.pack(anchor="w", pady=(px(4), px(2)))
         line = ttk.Frame(text)
         line.pack(fill="x", pady=(px(1), 0))
         self.actions = ttk.Frame(line)
@@ -209,6 +331,12 @@ class PlaybackHeading:
 
     def place_face(self):
         column = self.theme.px((COMPACT_COLUMN_DIP if self.show_portrait else COMPACT_MIC_COLUMN_DIP)[1])
+        face = getattr(self, "face", None)
+        if face is not None:
+            top = max(0, column - face.height) // 2
+            face.canvas.place(relx=.5, y=top, anchor="n")
+            face.host(self.portrait)
+            return
         top = max(0, column - self.portrait.winfo_reqheight()) // 2
         self.portrait.place(relx=.5, y=top, anchor="n")
 
@@ -426,6 +554,13 @@ class PlaybackHeading:
         if cue is not None and cue != self.cue and hasattr(self.tray, "announce_output"):
             self.tray.announce_output(self.title, cue)
         self.cue = cue
+        hero_speaking = bool(speaking) and cue is None and not model["muted"]
+        if getattr(self, "wave", None) is not None:
+            self.wave.set_speaking(hero_speaking)
+        if getattr(self, "face", None) is not None:
+            voice_name = model.get("playback_voice_name") or default
+            self.face.set_voice(voice_name.split()[0] if voice_name else default)
+            self.face.set_speaking(hero_speaking)
 
     cue = None
 
@@ -641,6 +776,13 @@ def output_controls(tray, body, model, *, compact=False):
     skip.grid(row=0, column=1, sticky="ew", padx=(px(2 if compact else 3), 0))
     mute.pinned_action = skip.pinned_action = True
     playback.pinned_actions = (mute, skip)
+    if not compact and getattr(tray, "pinned", False):
+        from .hero import Pill
+
+        pinned_tag = Pill(actions, theme.hero_colors, "PINNED", fill="bg", ink="muted",
+                          font=theme.mono_font(10), pad=(px(4), px(2)), text_hook=glass_hook(theme))
+        pinned_tag.canvas.accessible_name = "Pinned: Mute and Skip stay clickable"
+        pinned_tag.canvas.grid(row=0, column=2, padx=(px(6), 0))
 
     def watch_action(control, name, glyph):
         if theme.icon(glyph, gap=0) is not None:
@@ -1175,6 +1317,20 @@ def render_header(tray, content, model, *, before=None, home=False):
             state.configure(cursor="hand2")
             state.bind("<ButtonRelease-1>", lambda _e: (tray._select(tray.controller.show_health), "break")[1])
             state.grid(row=0, column=1, sticky="e", padx=px(6))
+    agent = agent_name(model.get("heading_agent")) if home and model.get("connected") else ""
+    if agent:
+        from .brand_icons import brand_photo
+        from .hero import Pill
+
+        pill = Pill(header, theme.hero_colors, agent, fill="chip", ink="muted", font=theme.text_font(12),
+                    image=brand_photo(theme, model.get("heading_agent") or "", model.get("heading_model") or "",
+                                      size=14),
+                    pad=(px(8), px(3)), gap=px(6))
+        pill.canvas.accessible_name = f"Agent: {agent}"
+        pill.canvas.grid(row=0, column=1, sticky="e", padx=(px(6), px(6)))
+        content.agent_pill = pill
+        if not pinned:
+            tray.drag_header(pill.canvas)
     if home and model["connection"] != "Not paired":
         slot = ttk.Frame(header)
         slot.grid(row=0, column=2, sticky="e")
@@ -1573,3 +1729,10 @@ def render(tray, content, model):
             layout()
             if content.speaker_popup is not None and content.speaker_popup.winfo_manager():
                 content.speaker_popup.lift()
+        # Portrait / Text only: the inline inbox preview under a hairline (Pill strip has none).
+        content.inbox = inbox_preview(tray, body, model)
+        if content.inbox is not None:
+            content.inbox.canvas.bind("<MouseWheel>", wheel, add="+")
+        layout()
+        if content.speaker_popup is not None and content.speaker_popup.winfo_manager():
+            content.speaker_popup.lift()

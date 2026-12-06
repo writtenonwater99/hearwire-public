@@ -11,6 +11,7 @@ from .control_glyphs import CONTROL_GLYPHS, glyph_image, glyph_png
 from .glass_text import edge_ink, outline_image, png, shadow_image, watch_caption, watch_label
 from .glass_ink import GlassInk
 from .design import control_colours, glow_ink, mark_swatch
+from .skin import hero_palette, resolve_skin, skin_key, skin_mode, skin_palette
 from .press import held, keep_presses
 from .playback_motion import _allows_motion
 from .tray import _bind
@@ -137,7 +138,7 @@ _NEXT_THEME_ID = 0
 
 class Theme:
     def __init__(self, root, read=system_palette, *, defer=None, preference="system", opacity=None, accent_colors=True, low_resource=False, greyscale_face=False,
-                 hair_tint="Lilac", glow_colour="Lime", ui_scale=1.0, amp_hair_speaking=False):
+                 hair_tint="Lilac", glow_colour="Lime", ui_scale=1.0, amp_hair_speaking=False, skin=None):
         global _NEXT_THEME_ID
         _NEXT_THEME_ID += 1
         self._theme_id = _NEXT_THEME_ID
@@ -145,6 +146,7 @@ class Theme:
         self.defer = defer
         self.read = read
         self.preference = preference
+        self.skin = skin_key(skin)
         self.accent_colors = accent_colors
         self.greyscale_face = greyscale_face
         self.amp_hair_speaking = bool(amp_hair_speaking)
@@ -181,6 +183,19 @@ class Theme:
         self.mode = None
         self.refresh()
 
+    @property
+    def hero_colors(self):
+        """The live palette plus the hero accents (lime, ring, waveform, chips, inbox tones)."""
+        return hero_palette(getattr(self, "skin", None), self.mode, self.colors)
+
+    def mono_font(self, size, *, strong=True):
+        """The site's JetBrains Mono role: Cascadia Mono, else Consolas, else Tk's fixed face."""
+        names = getattr(self, "_mono_names", None)
+        if names is None:
+            names = self._mono_names = set(font.families(self.root))
+        family = next((face for face in ("Cascadia Mono", "Consolas") if face in names), "TkFixedFont")
+        return family, -self.px(size), "bold" if strong else "normal"
+
     def resolve_fonts(self):
         names = font.families(self.root)
         self.family, self.semibold, self.semibold_weight = text_faces(names)
@@ -209,12 +224,20 @@ class Theme:
 
     def refresh(self):
         mode, palette = self.read()
-        if mode != "contrast" and self.preference in ("light", "dark"):
+        chosen = skin_key(getattr(self, "skin", None))
+        preference = skin_mode(chosen) or self.preference
+        if mode != "contrast" and preference in ("light", "dark"):
             glass = palette.get("bg") == GLASS_KEYS.get(mode)
-            mode = self.preference
+            mode = preference
             palette = LIGHT if mode == "light" else DARK
             if glass:  # The reader found transparency available; keep it for the chosen appearance.
                 palette = glass_palette(mode, palette, lambda: True)
+        if mode != "contrast":
+            # Frosted dark / Frosted light / Clear glass (hearwire.com "Make it yours").
+            palette = skin_palette(chosen, mode, palette, glass=palette.get("bg") == GLASS_KEYS.get(mode))
+        self.applied_skin = resolve_skin(chosen, mode)
+        # Only a chosen theme retints the acrylic; following Windows keeps the original frost.
+        self.backdrop.set_skin(chosen if mode != "contrast" else None)
         if not self.accent_colors and mode != "contrast":
             palette = dict(palette, talk_fill=palette["card"], talk_press=palette["pressed"],
                            talk_ink=palette["fg"], talk_hint=palette["card"], signal_ink=palette["fg"],

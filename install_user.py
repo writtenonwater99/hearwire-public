@@ -605,7 +605,7 @@ $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $a = New-ScheduledTaskAction -Execute $env:HW_EXE -Argument $env:HW_ARGS
 $t = New-ScheduledTaskTrigger -AtLogOn -User $user
 $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName $env:HW_TASK -Action $a -Trigger $t -Principal $p -Settings $s -Force:($env:HW_REPLACE -eq 'yes') | Out-Null
 Start-ScheduledTask -TaskName $env:HW_TASK
 """

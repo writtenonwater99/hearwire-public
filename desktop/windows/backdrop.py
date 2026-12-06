@@ -173,6 +173,16 @@ def transparency_enabled():
         return False
 
 
+def tint_colour(mode, skin=None):
+    """The acrylic tint for `mode`, or the chosen skin's glass surface (see skin.SKINS)."""
+    from .skin import SKINS
+
+    chosen = SKINS.get(skin) if isinstance(skin, str) else None
+    if chosen is not None and chosen.mode == mode:
+        return chosen.surface
+    return TINTS[mode][0]
+
+
 def glass_palette(mode, palette, available=transparency_enabled):
     """`palette` with its surface set to the colour key, or unchanged where the panel stays flat."""
     if mode not in KEYS or not available():
@@ -330,6 +340,7 @@ class Backdrop:
         self.subclassed = False
         self.passthrough = False  # A pinned panel passes input through; the catcher must not catch it.
         self.solid_window = None  # The flat panel faded with Tk `-alpha` while there is no acrylic.
+        self.skin = None  # Frosted dark / Frosted light / Clear glass tint (skin.SKINS); None keeps TINTS.
         self._subclass_proc = _SUBCLASSPROC(self._owner_proc)
 
     @property
@@ -488,6 +499,21 @@ class Backdrop:
             return False
         return True
 
+    def set_skin(self, skin):
+        """Retint live glass for a theme change; the flat panel takes the skin through its palette."""
+        if skin == self.skin:
+            return False
+        self.skin = skin
+        if self.catcher is None:
+            return False
+        try:
+            self.tint()
+            self.sync()
+        except (OSError, AttributeError, ValueError):
+            self._fallback()
+            return False
+        return True
+
     @property
     def effective_opacity(self):
         if self.focused or self.opacity >= 100:
@@ -512,7 +538,7 @@ class Backdrop:
 
     def tint(self):
         layers = opacity_layers(self.mode, self.effective_opacity)
-        color = _abgr(TINTS[self.mode][0], layers.tint)
+        color = _abgr(tint_colour(self.mode, self.skin), layers.tint)
         if not self.api.accent(self.hwnd, _ACRYLIC if layers.panel_acrylic else 0,
                                color if layers.panel_acrylic else 0):
             raise OSError("Windows refused the panel accent")

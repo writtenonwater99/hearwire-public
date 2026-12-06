@@ -262,6 +262,9 @@ class App:
         self.root.greyscale_face, self.root.accent_colors = portrait_preferences(settings)
         self.root.amp_hair_speaking = settings.get("amp_hair_speaking") is True
         self.root.show_portrait = show_portrait(settings)
+        from .skin import skin_key
+
+        self.root.skin = skin_key(settings.get("skin"))
         raw_scale = settings.get("ui_scale", 1.0)
         self.root.ui_scale = float(raw_scale) if type(raw_scale) in (int, float) and not isinstance(raw_scale, bool) else 1.0
         self.root.hair_tint, self.root.glow_colour = variations(settings)
@@ -1824,7 +1827,8 @@ class App:
             self.save_panel_preferences(tray_compact_position=list(position))
 
     def set_panel_compact(self, compact):
-        self.save_panel_preferences(tray_compact=compact)
+        # The Pill strip layout; expanding returns to Portrait/Text only, which the portrait flag records.
+        self.save_panel_preferences(tray_compact=compact, panel_layout="pill" if compact else None)
 
     def save_panel_preferences(self, **changes):
         if not self.smoke:
@@ -2944,7 +2948,19 @@ class App:
         paste.focus_set()
 
     def saved_backdrop_opacity(self):
+        from .skin import default_opacity, skin_key
+
+        if OPACITY_KEY not in self.settings:
+            # A chosen theme brings its own glass default (Frosted dark 70, light 78, Clear 12).
+            return default_opacity(skin_key(self.settings.get("skin")), opacity_value(None))
         return opacity_value(self.settings.get(OPACITY_KEY))
+
+    def panel_layout(self):
+        """Portrait, Text only or Pill strip, from the live strip state and the portrait setting."""
+        from .skin import layout_after_resize
+
+        return layout_after_resize(getattr(self.tray, "compact", False) is True,
+                                   getattr(self.root, "show_portrait", True) is not False)
 
     def preview_backdrop(self, value):
         show = getattr(self.root, "set_backdrop_opacity", None)
@@ -3444,6 +3460,45 @@ class App:
         theme_picker = settings.combobox(design, values=tuple(modes.values()), textvariable=appearance, state="readonly", width=1)
         theme_picker.accessible_name = "Appearance"
         theme_picker.pack(fill="x", pady=(0, px(8)))
+        # Theme + Layout, as hearwire.com "Make it yours": a chosen theme overrides Appearance,
+        # and picking Appearance again returns to the classic Windows look.
+        from .hero import Segmented
+        from .skin import LAYOUT_ORDER, LAYOUTS, SKIN_ORDER, SKINS, skin_key
+
+        skin_choice = tk.StringVar(master=window, value=skin_key(self.settings.get("skin")) or "")
+        layout_choice = tk.StringVar(master=window, value=self.panel_layout())
+        syncing = False
+
+        def pick_skin(key):
+            nonlocal syncing
+            syncing = True
+            try:
+                appearance.set("Light" if SKINS[key].mode == "light" else "Dark")
+                opacity.set(SKINS[key].opacity)
+            finally:
+                syncing = False
+
+        def appearance_picked(*_):
+            if not syncing and skin_choice.get():
+                skin_choice.set("")
+
+        settings.text("Theme", style="Section.TLabel", gap=4, parent=design)
+        skin_picker = Segmented(design, self.root.theme.hero_colors, [(key, SKINS[key].label) for key in SKIN_ORDER],
+                                skin_choice, font=self.root.theme.text_font(12, strong=True),
+                                height=px(34), on_pick=pick_skin, name="Theme")
+        skin_picker.canvas.pack(fill="x", pady=(0, px(8)))
+        window.skin_picker = skin_picker
+        settings.text("Layout", style="Section.TLabel", gap=4, parent=design)
+
+        def pick_layout(key):
+            if key in ("portrait", "text"):
+                face_shown.set(key == "portrait")
+
+        layout_picker = Segmented(design, self.root.theme.hero_colors, [(key, LAYOUTS[key]) for key in LAYOUT_ORDER],
+                                  layout_choice, font=self.root.theme.text_font(12, strong=True),
+                                  height=px(34), on_pick=pick_layout, name="Layout")
+        layout_picker.canvas.pack(fill="x", pady=(0, px(8)))
+        window.layout_picker = layout_picker
         # Backdrop opacity previews live on this panel and is kept only when saved.
         opacity = tk.IntVar(master=window, value=self.saved_backdrop_opacity())
         opacity_heading = ttk.Frame(design)
@@ -3480,6 +3535,15 @@ class App:
         amp_hair = tk.BooleanVar(master=window, value=self.settings.get("amp_hair_speaking") is True)
         face_shown = tk.BooleanVar(master=window, value=show_portrait(self.settings))
         settings.choice(parent=design, variable=face_shown, text="Show Bella portrait").pack(fill="x", pady=(0, px(8)))
+
+        def portrait_toggled(*_):
+            if layout_choice.get() != "pill":
+                wanted = "portrait" if face_shown.get() else "text"
+                if layout_choice.get() != wanted:
+                    layout_choice.set(wanted)
+
+        skin_traces = [(appearance, appearance.trace_add("write", appearance_picked)),
+                       (face_shown, face_shown.trace_add("write", portrait_toggled))]
         settings.choice(parent=design, variable=portrait, text="Greyscale face").pack(fill="x", pady=(0, px(8)))
 
         from .theme import UI_SCALE_MAX, UI_SCALE_MIN, normalize_ui_scale
@@ -3630,8 +3694,12 @@ class App:
                 choices.append(f"{scale_var.get()} scale")
             if selected_theme.get():
                 choices.append("Custom theme")
-            if appearance.get() != "System":
+            if skin_choice.get() in SKINS:
+                choices.append(SKINS[skin_choice.get()].label)
+            elif appearance.get() != "System":
                 choices.append(appearance.get())
+            if layout_choice.get() != "portrait":
+                choices.append(LAYOUTS.get(layout_choice.get(), "Portrait"))
             if opacity.get() != 50:
                 choices.append(f"{opacity.get()}% opacity")
             if not accent_colors.get():
@@ -3662,7 +3730,7 @@ class App:
         design_header.bind("<Return>", lambda _event: (toggle_design(), "break")[1])
         design_traces = [(var, var.trace_add("write", paint_design))
                          for var in (face_shown, portrait, amp_hair, scale_var, selected_theme, appearance, opacity,
-                                     accent_colors, low_resource)]
+                                     accent_colors, low_resource, skin_choice, layout_choice)]
         paint_design()
         settings.choice(text="Show captions", variable=captions).pack(fill="x")
 
@@ -3809,6 +3877,7 @@ class App:
                         appearance=appearance.get().lower(), update_checks=updates.automatic.get(),
                         greyscale_face=portrait.get(), amp_hair_speaking=amp_hair.get(),
                         show_portrait=face_shown.get(),
+                        skin=skin_choice.get(), panel_layout=layout_choice.get(),
                         ui_scale=scale_options.get(scale_var.get(), 1.0),
                         theme_colour=selected_theme.get(),
                         accent_colors=accent_colors.get(), low_resource=low_resource.get(),
@@ -3836,6 +3905,10 @@ class App:
                 preferences.pop("amp_hair_speaking", None)
             if preferences.get("show_portrait") is not False:
                 preferences.pop("show_portrait", None)  # Absent means shown; only "off" is written.
+            if not preferences.get("skin"):
+                preferences.pop("skin", None)  # Absent follows Windows' Appearance.
+            if preferences.get("panel_layout") == "portrait":
+                preferences.pop("panel_layout", None)  # Absent means Portrait.
             if preferences.get("ui_scale", 1.0) == 1.0:
                 preferences.pop("ui_scale", None)
             if preferences["voice_cooldown_seconds"] is None:
@@ -3881,12 +3954,17 @@ class App:
                     self.tray.rendered = None
                     self.tray.refresh_top()
                     self.tray.fit_panel()
+            compact = values["panel_layout"] == "pill"
+            if getattr(self.tray, "compact", False) is not compact and hasattr(self.tray, "set_compact"):
+                self.tray.set_compact(compact)
+            skin_changed = getattr(self.root, "skin", None) != (values["skin"] or None)
+            self.root.skin = values["skin"] or None
             scale_changed = getattr(self.root, "ui_scale", 1.0) != values["ui_scale"]
             if scale_changed:
                 self.root.ui_scale = values["ui_scale"]
                 if self.root.theme is not None:
                     self.root.theme.set_ui_scale(values["ui_scale"])
-            if (scale_changed
+            if (scale_changed or skin_changed
                     or self.root.theme_preference != preferences["appearance"]
                     or self.root.greyscale_face != values["greyscale_face"]
                     or getattr(self.root, "amp_hair_speaking", False) != values["amp_hair_speaking"]
@@ -3955,14 +4033,15 @@ class App:
         local_traces = [(var, var.trace_add("write", lambda *_: voice.paint_save()))
                         for var in (startup, push, reply, notifications, captions, key, appearance, portrait,
                                     face_shown, amp_hair, scale_var, selected_theme, accent_colors, low_resource, opacity,
-                                    updates.automatic, cooldown)]
+                                    updates.automatic, cooldown, skin_choice, layout_choice)]
 
         def remove_local_traces(event):
             if event.widget is not window:
                 return
             if preview_job is not None:
                 window.after_cancel(preview_job)
-            for var, trace in local_traces + design_traces + variation_traces + [(opacity, opacity_trace)]:
+            for var, trace in (local_traces + design_traces + variation_traces + skin_traces
+                               + [(opacity, opacity_trace)]):
                 var.trace_remove("write", trace)
             # Leaving Settings without saving puts back the saved opacity; after Save it is the same value.
             self.preview_backdrop(self.saved_backdrop_opacity())

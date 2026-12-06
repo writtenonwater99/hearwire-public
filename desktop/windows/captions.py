@@ -8,6 +8,9 @@ from .caption_channel import CaptionReader
 from .design import glow_swatch
 from .glass_ink import canvas_position
 from .glass_text import text_image
+from .hero import TextHook, draw_caption_runs
+from .playback_motion import _allows_motion
+from .skin import WORD_SECONDS, caption_runs, hero_palette, word_cursor
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,9 @@ class Captions:
         self.photos = []
         self.rows = ()
         self.motion_job = self.motion_item = self.motion_image = self.motion_photo = None
+        self.word_job = None
+        self.piece_started = time.monotonic()
+        self.current_lines = ()
         self.wheel_delta = 0
         self.top = None
         self.max_top = self.visible_top = 0
@@ -133,6 +139,8 @@ class Captions:
                     self.previous = (*self.previous[-_HISTORY_PIECES:], self.current)
             else:
                 self.previous = ()
+            if self.current is None or self.current.text != frame.text or self.current.piece != frame.piece:
+                self.piece_started = time.monotonic()
             self.current = frame
             self.top = None
             self.paint(animate=bool(frame.text), continuing=bool(continuing))
@@ -155,7 +163,10 @@ class Captions:
                 first_active = len(rows)
             # Keep the wrapping stable as an active piece becomes history.
             cleaned = clean_caption_text(piece.text) or piece.text
-            for index, line in enumerate(wrap_lines(cleaned, width, theme.title_font.measure)):
+            lines = tuple(wrap_lines(cleaned, width, theme.title_font.measure))
+            if current:
+                self.current_lines = tuple(line.split() for line in lines)
+            for index, line in enumerate(lines):
                 rows.append(((piece.pid, piece.utterance, piece.piece, index), line, current))
         pad_v = theme.px(6)
         capacity = max(1, (canvas.winfo_height() - pad_v * 2) // row_height)
@@ -218,10 +229,13 @@ class Captions:
                     plate = canvas.create_rectangle(theme.px(3), top_y, canvas_w - theme.px(3), top_y + span_h,
                                                     fill=fill, width=0)
                     self.art.append(plate)
+        cursor = self.word_cursor()
         for index, row in enumerate(self.rows):
             ink, font, _fill = self.colours(row)
             if index == 0 and self.visible_top > 0 and not row.current:
                 ink = theme.colors.get("dim", ink)
+            if row.current and cursor is not None and self.word_row(row, cursor, inset, font, glass):
+                continue
             item = canvas.create_text(inset, row.y, text=row.text, anchor="nw", fill=ink, font=font)
             self.art.append(item)
             if glass:
@@ -236,6 +250,70 @@ class Captions:
                                         lambda bitmap, marker=marker: canvas_position(canvas, marker, bitmap),
                                         lambda visible, item=item: canvas.itemconfigure(
                                             item, state="hidden" if visible else "normal"))
+
+        self.schedule_words(cursor)
+
+    # ---------------------------------------------------------------- word by word
+
+    def word_motion(self):
+        return not self.theme.low_resource_preference and _allows_motion()
+
+    def word_cursor(self):
+        """The spoken word in the current piece (hearwire.com: one word every 280 ms), or None
+        when no piece is live. Without motion the whole piece shows as spoken."""
+        if self.current is None or not self.current_lines:
+            return None
+        total = sum(len(words) for words in self.current_lines)
+        return word_cursor(time.monotonic() - self.piece_started, total, motion=self.word_motion())
+
+    def word_row(self, row, cursor, inset, font, glass):
+        """Draw one live caption line as spoken / lime current word / ahead runs."""
+        line = row.key[3] if len(row.key) > 3 else 0
+        if line >= len(self.current_lines):
+            return False
+        offset = sum(len(words) for words in self.current_lines[:line])
+        runs = caption_runs(self.current_lines[line], cursor - offset)
+        hook = self.glass_hook if glass else TextHook()
+        theme = self.theme
+        palette = hero_palette(getattr(theme, "skin", None), theme.mode, theme.colors)
+        items, _x = draw_caption_runs(self.canvas, inset, row.y, runs, font=font, palette=palette, text_hook=hook)
+        self.art.extend(items)
+        return True
+
+    @property
+    def glass_hook(self):
+        theme, canvas = self.theme, self.canvas
+        art = self.art
+
+        def glass(canvas_, item, text, font, ink):
+            try:
+                image = text_image(theme, text, font, ink, smooth=True, cache=False)
+            except (OSError, ValueError, KeyError):
+                return
+            x, y = canvas.coords(item)
+            marker = canvas.create_image(x, y, anchor=canvas.itemcget(item, "anchor"))
+            art.append(marker)
+            theme.glass_ink.set(canvas, marker, image,
+                                lambda bitmap, marker=marker: canvas_position(canvas, marker, bitmap),
+                                lambda visible, item=item: canvas.itemconfigure(
+                                    item, state="hidden" if visible else "normal"))
+
+        return TextHook(glass)
+
+    def schedule_words(self, cursor):
+        if self.word_job is not None:
+            self.canvas.after_cancel(self.word_job)
+            self.word_job = None
+        if cursor is None or self.closed or not self.word_motion():
+            return
+        total = sum(len(words) for words in self.current_lines)
+        if cursor < total:
+            self.word_job = self.canvas.after(round(WORD_SECONDS * 1000), self.word_tick)
+
+    def word_tick(self):
+        self.word_job = None
+        if not self.closed and self.motion_job is None and self.canvas.winfo_exists():
+            self.paint()
 
     def start_motion(self, old, width, row_height, inset):
         from PIL import Image, ImageColor
@@ -374,6 +452,12 @@ class Captions:
 
     def close(self, _event):
         self.closed = True
+        if self.word_job is not None:
+            try:
+                self.canvas.after_cancel(self.word_job)
+            except Exception:
+                pass
+            self.word_job = None
         self.cancel_motion(destroyed=True)
         if self.reader is not None:
             self.reader.close()

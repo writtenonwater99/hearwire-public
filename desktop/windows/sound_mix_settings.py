@@ -72,6 +72,28 @@ class SoundMix:
                                    default=default, low=low)
             slider.canvas.pack(fill="x")
             self.sliders[key], self.amounts[key] = slider, (amount, text)
+        # Live Sound mix EQ (hearwire.com "Make it yours"): music bars duck under Bella and the lime
+        # low-pass line follows Background while speaking and Muffle as the sliders move.
+        from .hero import MixEQ
+
+        theme = dialog.theme
+        self.eq_readout = ttk.Label(body, style="Muted.TLabel")
+
+        def readout(text):
+            if self.eq_readout.winfo_exists():
+                self.eq_readout.configure(text=text)
+            if getattr(self, "eq", None) is not None:
+                self.eq.canvas.accessible_value = text
+
+        self.eq = MixEQ(body, theme.hero_colors,
+                        level=lambda: self.vars["background_level"].get(),
+                        muffle=lambda: self.vars["muffle"].get() if self.filtered and "muffle" in self.vars else 0,
+                        width=px(300), height=px(72), font=theme.mono_font(10), on_readout=readout,
+                        motion=lambda: not getattr(theme, "low_resource", False) and theme.mode != "contrast")
+        self.eq.canvas.accessible_name = "Sound mix preview"
+        self.eq.canvas.pack(fill="x", pady=(px(8), px(2)))
+        self.eq_readout.configure(text=self.eq.readout)
+        self.eq_readout.pack(anchor="w", pady=(0, px(4)))
         if not self.filtered:
             dialog.text("Muffle needs the background filter, which is off on this PC. "
                         "Volume and level still apply.", style="Muted.TLabel", gap=4)
@@ -123,6 +145,9 @@ class SoundMix:
         amount, text = self.amounts.get(key, (None, None))
         if amount is not None and amount.winfo_exists():
             amount.configure(text=text(self.vars[key].get()))
+        eq = getattr(self, "eq", None)
+        if eq is not None and eq.canvas.winfo_exists():
+            eq.settle()
         if self.app.preview_id == PREVIEW_ID:
             if self.restart_job is not None:
                 self.window.after_cancel(self.restart_job)

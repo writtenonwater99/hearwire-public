@@ -75,6 +75,7 @@ class MessageLoop:
         self.tk_visible = None
         self.theme = None
         self.theme_preference = "system"
+        self.skin = None  # Frosted dark / Frosted light / Clear glass; None follows Windows.
         self.greyscale_face = False
         self.amp_hair_speaking = False
         self.show_portrait = True
@@ -448,7 +449,7 @@ class MessageLoop:
             self.theme = Theme(self.tk, defer=self.after_idle, preference=self.theme_preference,
                                opacity=self.backdrop_opacity, accent_colors=self.accent_colors, low_resource=self.low_resource,
                                greyscale_face=self.greyscale_face, hair_tint=self.hair_tint, glow_colour=self.glow_colour,
-                               ui_scale=self.ui_scale, amp_hair_speaking=self.amp_hair_speaking)
+                               ui_scale=self.ui_scale, amp_hair_speaking=self.amp_hair_speaking, skin=self.skin)
             # The glass catcher's window procedure runs inside dooneevent; it hands Tk work here.
             self.theme.backdrop.defer = self.after_idle
         return self.tk
@@ -464,6 +465,7 @@ class MessageLoop:
 
     def refresh_theme(self):
         self.theme.preference = self.theme_preference
+        self.theme.skin = getattr(self, "skin", None)
         self.theme.greyscale_face = self.greyscale_face
         self.theme.amp_hair_speaking = self.amp_hair_speaking
         self.theme.hair_tint, self.theme.glow_colour = self.hair_tint, self.glow_colour
