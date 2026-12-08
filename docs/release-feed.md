@@ -22,10 +22,14 @@ https://hearwire.com/releases/v1.json
 
 - `schema` is the integer `1`. A larger integer means a newer contract. Clients report it as "uses a newer format" and point to the download page.
 - `releases` maps a platform to its newest **downloadable** release. The platforms are `windows`, `linux`, `macos` and `ios`. An omitted platform has no published release yet.
-- Each release has exactly two fields:
+- Each release has two required fields:
   - `version` is `MAJOR.MINOR.PATCH`. Each part is plain decimal digits with no leading zeros, so `1.0.0-beta` and `v1.0.0` are both invalid.
   - `build` is an integer from 1 to 2147483647. Builds only increase within a platform.
-- Version 1 is closed. Any other key at any level makes the whole document unreadable. So do a duplicate key, a non-JSON constant such as `NaN`, a body over 64 KiB, or a response that is not `200`. In particular, the feed cannot name a file, a command or an address.
+- A release may also name its Core package with all three of these fields, never only some of them:
+  - `url` is a `.zip` under `https://hearwire.com/downloads/` (no port, user, query, fragment or `..`).
+  - `sha256` is the package's SHA-256 as 64 lowercase hex digits.
+  - `size` is its exact length in bytes, from 1 to 100 MiB.
+- Version 1 is closed. Any other key at any level makes the whole document unreadable. So do a package field that breaks the rules above, a duplicate key, a non-JSON constant such as `NaN`, a body over 64 KiB, or a response that is not `200`. The feed can never name a command, and a package address can only point into hearwire.com downloads.
 - Releases compare by the numeric `(major, minor, patch)` triple, then by `build`. So `0.10.0` is newer than `0.9.9`, and `0.1.0` build 3 is newer than `0.1.0` build 2.
 
 ## Client behaviour
@@ -41,8 +45,10 @@ https://hearwire.com/releases/v1.json
 Settings has an **About and updates** section. It shows the installed version and build, the result of the last check and a **Check now** button.
 
 - **Automatic check:** when the panel opens, the tray checks in the background at most once a day. Turning off **Check for updates automatically** stops this check and hides the badge.
-- **Update available:** a newer build shows a quiet footer badge, with no sound, popup or notification balloon. **Get update…** opens the download page. **Later** hides that build until a newer one is published.
-- **Saved state:** the results and choices are stored in `tray.json` as `update_checks`, `update_checked_at`, `update_ok_at`, `update_state`, `update_latest` and `update_later`. Older trays ignore these keys.
+- **Update available:** a newer build shows a quiet footer badge, with no sound, popup or notification balloon. **Later** hides that build until a newer one is published.
+- **Update & Restart:** when the newer release names a Core package, the badge and Settings offer **Update & Restart**. Only after the owner selects it, a background worker downloads the package (redirects may not leave `hearwire.com`), checks its exact size and SHA-256 before writing anything, rejects any ZIP entry with `..`, an absolute or drive path, a link or a device name, and checks that the package declares the published build. It then stages the code (`core/`, `hook/`, `desktop/`, `agent_adapters/`, `locales/`, `pyproject.toml` and the root `.py` launchers) in `.hearwire-update/`, backs up every file it replaces to `.hearwire-update/backup-<time>/` (the newest three are kept) and swaps the files in. Any failure restores the backed-up files. `.venv`, `models/`, `voices/`, `config.local.json`, `sound-mix.json`, the spool and other local state are never written. Progress reads **Downloading update…**, **Verifying…**, **Installing…** and **Restarting Hearwire…**. A detached helper then waits for the tray to exit, restarts the `Hearwire speaker` task if this install runs it, and reopens the tray. A Git checkout is not updated in place; use `hearwire update`.
+- **Open download page:** without a package, or when installing failed (the current version is kept), the offer opens the fixed download page instead.
+- **Saved state:** the results and choices are stored in `tray.json` as `update_checks`, `update_checked_at`, `update_ok_at`, `update_state`, `update_latest`, `update_artifact` and `update_later`. Older trays ignore these keys.
 
 ### Command line
 

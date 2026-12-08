@@ -104,3 +104,6 @@ sound-mix.draft.json
 sound-preview/
 tap-preview.json
 pcm-cache/
+
+# in-app update staging, rollback backups and lock (core/app_updates.py)
+.hearwire-update/

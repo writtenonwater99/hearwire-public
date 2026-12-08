@@ -1831,13 +1831,25 @@ def render(tray, content, model):
         elif model.get("update_badge"):
             badge = ttk.Frame(footer)
             badge.grid(row=0, column=0, sticky="w")
-            review = button(badge, "Update available", lambda: tray._select(app.updates.open_from_badge),
-                            "Quiet.TButton")
-            review.accessible_name = f"{model['update_badge']}. Review it in Settings"
+            phase = app.updates.phase()
+            if phase == "ready":
+                review = button(badge, "Update & Restart",
+                                lambda: tray._select(app.updates.install_from_badge), "Quiet.TButton")
+                review.accessible_name = (f"{model['update_badge']}. Update & Restart: downloads, verifies "
+                                          "and installs it, then restarts Hearwire")
+            elif phase in ("installing", "restarting"):
+                review = button(badge, app.updates.progress_text(),
+                                lambda: tray._select(app.updates.open_from_badge), "Quiet.TButton")
+                review.state(["disabled"])
+            else:
+                review = button(badge, "Update available", lambda: tray._select(app.updates.open_from_badge),
+                                "Quiet.TButton")
+                review.accessible_name = f"{model['update_badge']}. Review it in Settings"
             review.pack(side="left")
-            later = button(badge, "Later", lambda: tray._select(app.updates.later), "Quiet.TButton")
-            later.accessible_name = "Later: hide this update until a newer build"
-            later.pack(side="left")
+            if phase not in ("installing", "restarting"):
+                later = button(badge, "Later", lambda: tray._select(app.updates.later), "Quiet.TButton")
+                later.accessible_name = "Later: hide this update until a newer build"
+                later.pack(side="left")
         # Cohesive right-aligned 19px vector icon rail: Threads, Needs attention, Health, Settings.
         footer_actions = (("Threads", app.open_threads), ("Needs attention", app.open_attention),
                           ("Health", app.show_health),

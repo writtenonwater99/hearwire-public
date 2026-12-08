@@ -375,7 +375,7 @@ def test_the_badge_opens_about_and_updates_and_get_update_opens_the_fixed_page(t
     assert control(page, "TLabel", text="Hearwire 0.1.0 (build 2) for Windows") is not None
     status = tray.updates.section.line
     assert status.cget("text") == "Hearwire 0.4.0 (build 1) is available for Windows. Checked today."
-    get = control(page, "TButton", text="Get update…")
+    get = control(page, "TButton", text="Open download page")
     assert get.winfo_ismapped()
     press(get)
     assert tray.opened == ["https://hearwire.com/#apps"]
@@ -413,7 +413,7 @@ def test_check_now_reports_newer_current_older_unpublished_and_unavailable(tray,
     press(check)
     settle(tray)
     assert source.calls == 1 and label.cget("text") == status
-    assert bool(control(page, "TButton", text="Get update…").winfo_manager()) is offer
+    assert bool(control(page, "TButton", text="Open download page").winfo_manager()) is offer
     assert check.instate(["!disabled"])
     # Checking changes nothing else: Settings has no unsaved changes and Cancel closes it directly.
     press(control(page, "TButton", text="Cancel"))
