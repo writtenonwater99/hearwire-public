@@ -2,9 +2,11 @@
 import base64
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from threading import Lock
 import time
 
@@ -15,11 +17,40 @@ from t3_text import clean
 
 LIMIT = 200
 AGE = 30 * 86400
-PROMPT_FALLBACK_DELAY_S = 4.5
+# Seconds a fresh prompt waits for real commentary or thinking before the prompt confirmation speaks.
+# Was 4.5 (12-01); 2.5 since 12-07. Override: env HEARWIRE_PROMPT_FALLBACK_DELAY_S or the
+# config.local.json key prompt_fallback_delay_s.
+PROMPT_FALLBACK_DELAY_S = 2.5
+PROMPT_FALLBACK_DELAY_ENV = "HEARWIRE_PROMPT_FALLBACK_DELAY_S"
 PROMPT_FALLBACK_WINDOW_S = 25.0
 IDENTITY_BUDGET_S = .1
 IDENTITY_STEPS = 1000   # SQLite VM steps between budget checks
 IDENTITY_TRIES = 2
+
+
+def prompt_fallback_delay(settings=None, env=None):
+    """The prompt-confirmation grace in seconds: env, then config, then PROMPT_FALLBACK_DELAY_S.
+
+    Reads the config only through a routing module some caller already loaded (hooks and the relay
+    always have), so this core module never loads config.local.json itself. Out-of-range or unreadable
+    values fall back to the default."""
+    env = os.environ if env is None else env
+    candidates = [env.get(PROMPT_FALLBACK_DELAY_ENV)]
+    if settings is None:
+        loaded = sys.modules.get("routing") or sys.modules.get("hook.routing")
+        settings = getattr(loaded, "settings", None)
+    if isinstance(settings, dict):
+        candidates.append(settings.get("prompt_fallback_delay_s"))
+    for raw in candidates:
+        if raw is None or raw == "" or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= value <= 15:
+            return value
+    return PROMPT_FALLBACK_DELAY_S
 RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting", "completed", "failed",
                 "interrupted", "cancelled", "rolled_back")
 LINEAGES = ("subagent", "side_chat", "workflow_step", "delegated")
@@ -497,7 +528,7 @@ class Reader:
         from thinking_opening import shape_thinking_confirmation
 
         ensure_prompt_llm_warm()
-        fallback_delay = PROMPT_FALLBACK_DELAY_S if prompt_fallback_delay_s is None else float(prompt_fallback_delay_s)
+        fallback_delay = prompt_fallback_delay() if prompt_fallback_delay_s is None else float(prompt_fallback_delay_s)
 
         notes = {}
         self.opening_timing = {}

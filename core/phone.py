@@ -5,7 +5,7 @@ if __name__ == "__main__":  # run by path from core/: hook/ and desktop/ live at
     if _dirname(_dirname(_abspath(__file__))) not in _sys.path:
         _sys.path.insert(1, _dirname(_dirname(_abspath(__file__))))
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
 import io
 import json
 import math
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from time import monotonic
 import wave
 
 import numpy as np
@@ -42,6 +43,14 @@ class MonoPCM:
 
 
 LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
+LIMITER = "alimiter=limit=0.8414:level=false:latency=true"
+# phone_fast_render (config, default off for a canary rollout): one ffmpeg pass per part with a
+# per-voice static gain measured in-process, and a one-clause first part so the phone starts sooner.
+FAST_FIRST_PART = 50
+FAST_GAIN_SMOOTHING = 0.25   # later group openers nudge a voice's gain; one odd clip cannot swing it
+WATCH_FALLBACK_S = 2.0       # safety net when a render/ event is missed
+POLL_S = .15                 # the old poll, kept for filesystems without change notification
+PASS_GAP_S = .02             # spin guard: the renderer's own receipts wake the watch too
 
 
 def renderer_run(command, **options):
@@ -64,6 +73,48 @@ def group_filter(command, pcm):
     # Reference values satisfy the linear-mode LRA and true-peak checks.
     return (LOUDNORM + f":linear=true:measured_I={-16 - gain}:measured_TP=-60"
             ":measured_LRA=1:measured_thresh=-50,alimiter=limit=0.8414:level=false:latency=true")
+
+
+def fast_render(engine):
+    """True when this renderer should use the single-pass phone path (config flag phone_fast_render)."""
+    config = getattr(engine, "c", None)
+    if isinstance(config, dict) and "phone_fast_render" in config:
+        return config["phone_fast_render"] is True
+    return routing.settings.get("phone_fast_render") is True
+
+
+def _level(samples):
+    """(gated RMS level, sample peak) in dBFS for mono float PCM: a cheap loudness stand-in.
+
+    Uses 400 ms blocks with the -70 dB absolute and -10 dB relative gates of BS.1770, without
+    K-weighting; speech lands within a dB or two of loudnorm's integrated reading."""
+    x = np.asarray(samples, dtype=np.float32)
+    if not x.size:
+        return -math.inf, -math.inf
+    peak = float(np.max(np.abs(x)))
+    block = max(1, int(speaker.SR * 0.4))
+    usable = x[:x.size - x.size % block] if x.size >= block else x
+    energy = np.mean(np.square(usable.reshape(-1, min(block, usable.size)), dtype=np.float64), axis=1)
+    loud = energy[energy > 10 ** (-70 / 10)]
+    if loud.size:
+        loud = loud[loud > np.mean(loud) * 10 ** (-10 / 10)]
+    level = 10 * math.log10(float(np.mean(loud))) if loud.size else -math.inf
+    return level, (20 * math.log10(peak) if peak > 0 else -math.inf)
+
+
+def fast_filter(engine, voice, pcm):
+    """Single-pass filter: the voice's static gain toward -16 LUFS, then the soft limiter."""
+    level, peak = _level(np.frombuffer(pcm, dtype="<f4"))
+    measured = min(20.0, -16 - level if math.isfinite(level) else 0.0,
+                   -1.5 - peak if math.isfinite(peak) else 20.0)
+    gains = getattr(engine, "_phone_voice_gain", None)
+    if gains is None:
+        gains = engine._phone_voice_gain = {}
+    if math.isfinite(level):
+        old = gains.get(voice)
+        gains[voice] = measured if old is None else old + FAST_GAIN_SMOOTHING * (measured - old)
+    gain = gains.get(voice, 0.0)
+    return f"volume={gain:.2f}dB,{LIMITER}"
 
 
 def ffmpeg_path(*, path=None):
@@ -107,7 +158,9 @@ def render(engine, job, destination, audio_filter, *, preview_voice=None, strict
                        "-f", "f32le", "-ar", str(speaker.SR), "-ac", "1", "-i", "pipe:0"]
             if audio_filter is None:
                 if job.get("_progress_kind") == "opening":
-                    audio_filter = getattr(engine, "_last_phone_filter", None) or "alimiter=limit=0.8414:level=false:latency=true"
+                    audio_filter = getattr(engine, "_last_phone_filter", None) or LIMITER
+                elif fast_render(engine):
+                    audio_filter = fast_filter(engine, voice, data)
                 else:
                     audio_filter = group_filter(command, data)
                     engine._last_phone_filter = audio_filter
@@ -200,6 +253,7 @@ def render_group(engine, root, path):
     part = 0
     audio_filter = None
     complete = False
+    first_limit = FAST_FIRST_PART if fast_render(engine) else 85
     try:
         request = json.loads(path.read_text(encoding="utf8"))
         key = request["id"]
@@ -216,7 +270,7 @@ def render_group(engine, root, path):
                     lang = job["language"] = job_language(job, engine.c)
                     for piece in engine._pieces(job["text"], job["kind"], lang):
                         # Leave room for the cue and project name in the opener; openings stay single-part.
-                        base_limit = 140 if job.get("_progress_kind") == "opening" else (85 if part == 0 and not pieces else 160)
+                        base_limit = 140 if job.get("_progress_kind") == "opening" else (first_limit if part == 0 and not pieces else 160)
                         limit = language_budget(base_limit, lang)
                         pieces.extend(dict(job, text=text) for text in engine.spk.group_sentences(
                             engine.spk.sentences(piece), target=limit, max_len=limit))
@@ -249,11 +303,23 @@ def main():
     hub_store.initialize(root)
     from voices import VoiceLibrary
     engine = speaker.Speaker(headless=True, voice_library=VoiceLibrary(root))
-    while True:
-        for path in sorted((root / "render").glob("*.json")):
-            render_group(engine, root, path)
-            path.unlink(missing_ok=True)
-        time.sleep(.15)
+    from file_wake import open_watch
+
+    render_dir = root / "render"
+    with ExitStack() as lifetime:
+        # The watch opens before the first scan, so a job written in between still wakes the loop.
+        wait = open_watch((render_dir,), lifetime)
+        while True:
+            started = monotonic()
+            for path in sorted(render_dir.glob("*.json")):
+                render_group(engine, root, path)
+                path.unlink(missing_ok=True)
+            time.sleep(POLL_S if wait is None else max(0.0, PASS_GAP_S - (monotonic() - started)))
+            if wait is not None:
+                try:
+                    wait(WATCH_FALLBACK_S)
+                except OSError:
+                    wait = None
 
 
 if __name__ == "__main__":

@@ -238,3 +238,105 @@ def command(directory, operation, origin='', *, bound=True, stamp=None):
             + 'if command -v "$py" >/dev/null; then exec "$py" -I -B -c ' + shlex.quote(program)
             + ' ' + shlex.join([operation, origin]) + '; fi; '
             + f'op={shlex.quote(operation)}; origin={shlex.quote(origin)}; bound={int(bound)}; at={at}; ' + SHELL_ADMIT)
+
+
+# -- Connection sharing for the unrestricted forward (opt-in: ssh_control_master) -----------------
+# A forward pays a full SSH handshake per event (150-400 ms). With ssh_control_master true in
+# config.local.json (or HEARWIRE_SSH_CONTROL_MASTER=1), forwards ride a shared master connection held
+# for CONTROL_PERSIST_S seconds. Forwards themselves never become the master (ControlMaster=no): an
+# OpenSSH master forked by a forward keeps the caller's stderr pipe open on some versions, which would
+# hold subprocess.run until its timeout. A separate detached `ssh ... true` with ControlMaster=auto and
+# no pipes starts the master instead. Never on Windows (its OpenSSH has no multiplexing), and never on
+# the restricted path, whose ControlMaster=no is deliberate (relay_client.ISOLATION).
+CONTROL_FLAG, CONTROL_ENV = 'ssh_control_master', 'HEARWIRE_SSH_CONTROL_MASTER'
+CONTROL_PERSIST_S = 120
+CONTROL_SOCKET = '%C'     # hash of host, port, user: short and fixed-length (OpenSSH 6.7+)
+_SOCKET_PATH_MAX = 100    # sun_path is 104 bytes on macOS; ssh adds a temporary suffix while binding
+# Fatal option errors OpenSSH prints before it connects. A mux error after a session opened is NOT
+# here: the hub may already hold the reply, and a retry could speak it twice.
+_CONTROL_REJECTED = ('ControlPath', 'ControlMaster', 'ControlPersist', 'percent_expand', 'unknown key',
+                     'Bad configuration option', 'command-line line')
+
+
+def control_enabled(settings, env=None, platform=None):
+    env = os.environ if env is None else env
+    if (platform or sys.platform) == 'win32':
+        return False
+    raw = str(env.get(CONTROL_ENV) or '').strip().lower()
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    return isinstance(settings, dict) and settings.get(CONTROL_FLAG) is True
+
+
+def control_dir(home=None):
+    """A private (0700, owned, not a link) socket directory, or None if it cannot be made so."""
+    import stat
+    base = Path(home) if home else Path.home()
+    path = base / '.hearwire' / 'ssh-mux'
+    try:
+        os.makedirs(path.parent, mode=0o700, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            os.chmod(path, 0o700)
+            if stat.S_IMODE(os.lstat(path).st_mode) & 0o077:
+                return None
+    except (OSError, AttributeError):
+        return None
+    if len(str(path)) + 1 + 40 + 20 > _SOCKET_PATH_MAX:
+        return None
+    return path
+
+
+def control_options(settings, env=None, platform=None, home=None):
+    """ssh -o options for a forward that uses a shared connection when one is up, else []."""
+    if not control_enabled(settings, env, platform):
+        return []
+    path = control_dir(home)
+    if path is None:
+        return []
+    return ['-o', 'ControlMaster=no', '-o', f'ControlPath={path / CONTROL_SOCKET}']
+
+
+def control_rejected(result):
+    """True when ssh refused the sharing options before connecting (so nothing reached the hub)."""
+    if getattr(result, 'returncode', None) != 255 or (getattr(result, 'stdout', '') or '').strip():
+        return False
+    err = getattr(result, 'stderr', '') or ''
+    return 'hearwire-state ' not in err and any(word in err for word in _CONTROL_REJECTED)
+
+
+def warm_control_master(base, host, settings, detach, log=lambda _: None, env=None, platform=None, home=None):
+    """Start the shared master in the background when none is up. One starter per CONTROL_PERSIST_S/4
+    (an O_EXCL marker), detached with no pipes; it runs `true` on the hub and stays CONTROL_PERSIST_S
+    seconds after the last forward. False when nothing was started."""
+    if not control_enabled(settings, env, platform):
+        return False
+    path = control_dir(home)
+    if path is None:
+        return False
+    marker = path / '.starting'
+    try:
+        try:
+            if time.time() - os.lstat(marker).st_mtime < CONTROL_PERSIST_S / 4:
+                return False
+            os.unlink(marker)
+        except FileNotFoundError:
+            pass
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except OSError:
+        return False
+    try:
+        detach([*base, '-o', 'ControlMaster=auto', '-o', f'ControlPath={path / CONTROL_SOCKET}',
+                '-o', f'ControlPersist={CONTROL_PERSIST_S}', host, 'true'])
+        return True
+    except Exception as exc:
+        log(f'forward: ssh connection sharing not started ({type(exc).__name__})')
+        return False

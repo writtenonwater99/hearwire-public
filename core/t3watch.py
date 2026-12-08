@@ -6,12 +6,16 @@ instance exclusively for hooks"). Settings in config.local.json:
 
     "t3_watch": "auto" | "off"                       (default auto)
     "t3_watch_skip": ["claudeAgent", "codex"]        (instances whose hooks speak for them)
+    "t3watch_file_watch": true | false               (default true: wake on database file events)
 
 Read-only on T3's database (an alpha app's private file): a query-only connection, short reads,
-PRAGMA data_version to notice commits, and no triggers or writes. On first run it records where
+PRAGMA data_version to notice commits, and no triggers or writes. Commits are noticed by a change
+event on the database folder (and its -wal file) where the platform supports it; the 30 s full look
+stays as the safety net, and a filesystem without events falls back to the 0.5 s / 2 s poll. On first run it records where
 every thread is and stays silent about history; after a restart it only catches up on replies that
 finished in the last minute. Each run is claimed once (state file) before it is spoken.
 """
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import os
@@ -35,6 +39,8 @@ CLAIM_DAYS = 7
 MAX_CHECKPOINTS = 4096
 ACTIVE_S, IDLE_S, DOWN_S = 0.5, 2.0, 10.0
 FULL_EVERY_S = 30        # a full look even when data_version says nothing changed
+EVENT_GAP_S = 0.2        # streaming replies write constantly: at most one look per gap on events
+STOP_SLICE_S = 1.0       # with a caller's stop event, idle waits are sliced so stop is noticed
 PAGE = 50
 
 
@@ -59,8 +65,9 @@ def _outcome(result):
 
 class Watcher:
     def __init__(self, speak, db=None, state=None, skip=HOOKED, clock=time.time, log=lambda m: None,
-                 quiet_agents=True):
+                 quiet_agents=True, file_watch=True):
         self.quiet_agents = quiet_agents
+        self.file_watch = file_watch is True
         self.speak, self.db, self.path = speak, Path(db or t3_db()), Path(state or STATE)
         self.skip, self.clock, self.log = set(skip), clock, log
         self.started = clock()
@@ -215,26 +222,72 @@ class Watcher:
             self.pending.setdefault(tid, now)     # more pages: continue next cycle
         return changed
 
+    # -- waiting ---------------------------------------------------------------------------------
+    def _watch_paths(self):
+        """The database folder (catches -wal creation and writes on inotify and Windows) plus the
+        files themselves for kqueue, which reports a folder only when an entry is added or removed."""
+        files = [self.db] + [p for p in (Path(str(self.db) + "-wal"),) if p.exists()]
+        return tuple(files) if sys.platform == "win32" else (self.db.parent, *files)
+
+    def _open_watch(self, lifetime):
+        if not self.file_watch:
+            return None, ()
+        from file_wake import open_watch
+
+        paths = self._watch_paths()
+        try:
+            wait = open_watch(paths, lifetime, files=True)
+        except Exception:   # an odd path or platform must never stop the poll fallback
+            wait = None
+        return wait, paths
+
     def run(self, stop=None):
+        caller_stop = stop is not None
         stop = stop or threading.Event()
-        while not stop.is_set():
-            now = self.clock()
-            if now - self.digest_swept >= quiet.DIGEST_SWEEP:
-                quiet.prune_digest(now=now)
-                self.digest_swept = now
-            try:
-                if self.con is None:
-                    self.connect()
-                    self.version = None
-                wait = ACTIVE_S if self.poll() else IDLE_S
-            except sqlite3.Error as exc:
-                self.log(f"t3watch: {exc}; retrying")
+        with ExitStack() as lifetime:
+            watch, watched = self._open_watch(lifetime)
+            if self.file_watch:
+                self.log("t3watch: " + ("waking on database file events" if watch else "file events unavailable; polling"))
+            last_look = 0.0
+            while not stop.is_set():
+                now = self.clock()
+                if now - self.digest_swept >= quiet.DIGEST_SWEEP:
+                    quiet.prune_digest(now=now)
+                    self.digest_swept = now
                 try:
-                    self.con and self.con.close()
-                except sqlite3.Error:
-                    pass
-                self.con, wait = None, DOWN_S
-            stop.wait(wait)
+                    if self.con is None:
+                        self.connect()
+                        self.version = None
+                    wait = ACTIVE_S if self.poll() else IDLE_S
+                except sqlite3.Error as exc:
+                    self.log(f"t3watch: {exc}; retrying")
+                    try:
+                        self.con and self.con.close()
+                    except sqlite3.Error:
+                        pass
+                    self.con, wait = None, DOWN_S
+                last_look = time.monotonic()
+                if watch is None or self.con is None:
+                    stop.wait(wait)
+                    continue
+                if self._watch_paths() != watched:     # the -wal file came or went: watch the new set
+                    lifetime.close()
+                    watch, watched = self._open_watch(lifetime)
+                    if watch is None:
+                        continue
+                # Unsettled runs keep the short wait (more pages, text not landed yet); otherwise sleep
+                # until the database changes, with the 30 s full look as the safety net.
+                timeout = wait if wait == ACTIVE_S else FULL_EVERY_S
+                if caller_stop:
+                    timeout = min(timeout, STOP_SLICE_S)
+                try:
+                    watch(timeout)
+                except OSError:
+                    watch = None
+                    continue
+                gap = EVENT_GAP_S - (time.monotonic() - last_look)
+                if gap > 0:
+                    stop.wait(gap)
 
 
 def start(settings, speak, log=lambda m: None):
@@ -243,7 +296,8 @@ def start(settings, speak, log=lambda m: None):
         return None
     skip = settings.get("t3_watch_skip")
     watcher = Watcher(speak, skip=skip if isinstance(skip, list) else HOOKED, log=log,
-                      quiet_agents=settings.get("quiet_agent_threads", True) is not False)
+                      quiet_agents=settings.get("quiet_agent_threads", True) is not False,
+                      file_watch=settings.get("t3watch_file_watch", True) is not False)
     threading.Thread(target=watcher.run, name="t3watch", daemon=True).start()
     log(f"t3watch: watching T3 (hooks cover {', '.join(sorted(watcher.skip)) or 'nothing'})")
     return watcher

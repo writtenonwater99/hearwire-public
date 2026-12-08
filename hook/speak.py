@@ -36,8 +36,6 @@ import routing
 sys.path.insert(0, str(routing.ROOT))
 import inbox_hook
 import permission_speech
-from language import detect_language, normalize_language, language_budget
-from speakability import detection_text, sentences
 import policy_job
 import summary_backend
 import ssh_spool
@@ -45,6 +43,34 @@ import hook_storage
 import quiet
 from t3_text import clean as t3_display_text, event_text as t3_event_text
 from hook import db_budget
+
+
+# language and speakability cost ~10-15 ms to import and the hub-mode foreground hook never
+# calls them (it only writes the event file and detaches), so they load on first use.
+def detect_language(*args, **kwargs):
+    from language import detect_language as impl
+    return impl(*args, **kwargs)
+
+
+def normalize_language(*args, **kwargs):
+    from language import normalize_language as impl
+    return impl(*args, **kwargs)
+
+
+def language_budget(*args, **kwargs):
+    from language import language_budget as impl
+    return impl(*args, **kwargs)
+
+
+def detection_text(*args, **kwargs):
+    from speakability import detection_text as impl
+    return impl(*args, **kwargs)
+
+
+def sentences(*args, **kwargs):
+    from speakability import sentences as impl
+    return impl(*args, **kwargs)
+
 
 # The voice dir is wherever this file's repo lives (hook/ is one level down). It must be
 # on the Windows filesystem (/mnt/c/...) because speaker.py runs there.
@@ -145,10 +171,26 @@ def read_event(argv=None, stdin=None):
             os.remove(argv[2])
         except OSError:
             pass
+        _child_maintenance()
     else:
         stdin = stdin or sys.stdin
         raw = getattr(stdin, "buffer", stdin).read()
     return json.loads(raw)
+
+
+_MAINTAINED = False   # this process already pruned (a deferred child); on_stop need not repeat it
+
+
+def _child_maintenance():
+    """State pruning and notice sweeps, moved off the agent-blocking hook into the detached child
+    that reads the deferred event file (speak.py, codex.py, hearwire.py and terminal_wrapper.py
+    children all read it here). Best effort: never stops the event."""
+    global _MAINTAINED
+    _MAINTAINED = True
+    try:
+        _prune_marks()
+    except Exception as e:
+        log(f"prune: {e!r}")
 
 
 def defer(d, script):
@@ -168,7 +210,8 @@ def defer(d, script):
     path = None
     try:
         private_dir(STATE)
-        _prune_marks()
+        # _prune_marks and the notice sweeps run in the detached child (see _child_maintenance): the agent
+        # waits only for this event file and one fork.
         path = os.path.join(STATE, f"evt-{hook_storage.queue_name(time.time_ns())}.json")
         with hook_storage.atomic_writer(path) as f:
             json.dump(d, f)
@@ -396,6 +439,8 @@ def enqueue(text, kind="speak", session=None, after=None, who=None, *, start_spe
     with hook_storage.atomic_writer(os.path.join(SPOOL, name)) as f:
         json.dump(job, f)
     _LOCAL_JOBS += 1
+    if _JOB_SINK is not None:
+        _JOB_SINK.append(n)
     if mark and "_progress_key" not in meta:
         _touch(_mark_path(session))
     if not phone_line and start_speaker:
@@ -771,6 +816,9 @@ def shape_event_if_enabled(d, source="claude"):
         return False
     import spoken_script
 
+    if _speak_first_here() and spoken_script.speak_first_plan(
+            raw, settings=routing.settings, source=source, lang=d.get("language")) is not None:
+        return True   # spoken on this machine: _speak_final speaks the lead now and shapes the rest behind it
     title = ident(d, source).get("title") or ""
     shaped = spoken_script.shape_reply(
         raw, settings=routing.settings, source=source, title=title, lang=d.get("language"), log=log
@@ -781,10 +829,51 @@ def shape_event_if_enabled(d, source="claude"):
     return True
 
 
+def _speak_first_here():
+    """speak_first_shape_behind is on and this machine is the one that will enqueue the reply. With a
+    hub (remote, or served here) the origin still shapes the whole reply once before forwarding,
+    because the receiving device may have no shaper and the hub wire carries one script per reply."""
+    import spoken_script
+
+    return (spoken_script.speak_first_enabled(routing.settings)
+            and (bool(os.environ.get("HEARWIRE_FROM_RELAY"))
+                 or not (FORWARD_HOST or routing.settings.get("hub_serve"))))
+
+
+def _speak_first_final(d, text, source):
+    """Speak a deterministic lead sentence at once, then shape only the rest behind it as a tail
+    (enqueue(after=head_n) keeps it right after its head). False when the reply has no lead to split
+    off or no model may shape it; the caller then shapes the whole reply as before."""
+    import spoken_script
+
+    plan = spoken_script.speak_first_plan(text, settings=routing.settings, source=source, lang=d.get("language"))
+    if plan is None:
+        return False
+    sid = d.get("session_id")
+    who = ident(d, source)
+    receipt = _receipt_fields(d, who)
+    mid = "final-" + (receipt.get("reply_line") or uuid.uuid4().hex)
+    if receipt or who.get("_policy_line"):
+        receipt["reply_stage"] = "head"
+    t0 = time.monotonic()
+    head_n = enqueue(plan.lead, session=sid, who=who, message_id=mid, index="final", part="head",
+                     language=plan.lang, **receipt)
+    if receipt and head_n is not None:
+        who = {**who, **receipt, "reply_stage": "tail"}
+    tail = spoken_script.shape_remainder(plan, settings=routing.settings, source=source,
+                                         title=who.get("title") or "", log=log)
+    enqueue(tail, session=sid, after=head_n, who=who, message_id=mid, index="tail", part="tail", language=plan.lang)
+    log(f"stop: spoke lead first ({len(plan.lead)} chars), tail {len(tail)} chars after "
+        f"{time.monotonic() - t0:.2f}s, from {len(text)} chars")
+    return True
+
+
 def _speak_final(d, source="claude"):
     """Final-only mode turn end: adaptive whole-reply spoken script when enabled, else legacy budget + tail."""
     text = (d.get("last_assistant_message") or "").strip()
     if "_spoken_script" in d or routing.settings.get("voice_shaper") == "adaptive":
+        if "_spoken_script" not in d and _speak_first_here() and _speak_first_final(d, text, source):
+            return
         if "_spoken_script" in d:
             shaped = (d.get("_spoken_script") or "").strip()
         else:
@@ -832,7 +921,8 @@ def _speak_final(d, source="claude"):
 
 
 def on_stop(d):
-    _prune_marks()
+    if not _MAINTAINED:
+        _prune_marks()
     if SPEAK_MODE == "final":
         return _speak_final(d, _event_source(d))
     if _age(_mark_path(d.get("session_id"))) < STOP_FALLBACK_S:
@@ -1296,13 +1386,24 @@ def forward_if_owned_elsewhere(d, source=None):
         _delivered(selected or "hub")
         return True
     ordinary_reply = not permission and ssh_spool.ordinary_reply(d)
-    outgoing = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=3",
-                FORWARD_HOST, ssh_spool.command(routing.directory, 'forward', FORWARD_ME,
-                                                bound=ssh_spool.ordinary_reply(d), stamp=d['_spooled_at'])]
+    base = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=3"]
+    # Unrestricted path only: the restricted path (relay_client) keeps ControlMaster=no on purpose.
+    mux = ssh_spool.control_options(routing.settings)
+    remote = ssh_spool.command(routing.directory, 'forward', FORWARD_ME,
+                               bound=ssh_spool.ordinary_reply(d), stamp=d['_spooled_at'])
+    outgoing = [*base, *mux, FORWARD_HOST, remote]
     deadline = time.monotonic() + 6
     try:
         r = subprocess.run(outgoing, input=session + "\n" + line + offer + "\n",
                            capture_output=True, encoding="utf-8", timeout=6)
+        if mux and ssh_spool.control_rejected(r):
+            # OpenSSH refused the options before connecting, so nothing was sent: retry plainly.
+            log("forward: ssh rejected connection sharing; sending without it")
+            mux, outgoing = [], [*base, FORWARD_HOST, remote]
+            r = subprocess.run(outgoing, input=session + "\n" + line + offer + "\n", capture_output=True,
+                               encoding="utf-8", timeout=max(0.5, deadline - time.monotonic()))
+        if mux:
+            ssh_spool.warm_control_master(base, FORWARD_HOST, routing.settings, detach, log)
     except (OSError, subprocess.SubprocessError, UnicodeError) as e:
         # Once SSH may have sent the reply, cached selection cannot establish non-admission.
         unsent = isinstance(e, FileNotFoundError)
@@ -1392,13 +1493,26 @@ def _main():
     if os.environ.get(GUARD_ENV):
         return
     _REPORT = True
-    hook_storage.sweep_approval_notices()
+    if not _hub_foreground():
+        hook_storage.sweep_approval_notices()
     try:
         d = read_event()
     except Exception:
         return _outcome("silent:invalid-event")
     if not isinstance(d, dict):
         return _outcome("silent:invalid-event")
+    return _handle_event(d)
+
+
+def _hub_foreground():
+    """The agent-blocking hook of a hub client: it defers (nearly) every event to a detached child,
+    which does the sweeps instead, so the agent only waits for stdin -> event file -> fork."""
+    return bool(FORWARD_HOST) and not os.environ.get(DEFER_ENV) and not os.environ.get("HEARWIRE_FROM_RELAY")
+
+
+def _handle_event(d):
+    """Everything after the payload is read: one hook event, dispatched as `speak.py < event` does."""
+    global _REPORT
     mark_wrapped_provider(d)
     d = t3_event_text(d)
     phone_approvals = routing.settings.get("phone_approvals") is True
@@ -1449,6 +1563,44 @@ def _main():
         on_notification(d)
     elif ev == "PermissionRequest":
         permission_speech.render(sys.modules[__name__], d, "claude")
+
+
+_JOB_SINK = None   # a list while event_to_jobs runs: the spool numbers this event wrote
+
+
+def event_to_jobs(d, *, hub_voices=None):
+    """In-process twin of `HEARWIRE_FROM_RELAY=1 speak.py < event` for a relay that already holds a
+    relayed hook event (remote_relay.play_events spawns one Python per event today).
+
+    Returns the spool numbers this call wrote (a summarizer tail may still follow from its own
+    child). Signatures, CLI behaviour and the per-process globals stay as they were: this saves and
+    restores them, and sets the relay environment only for the call. Not thread-safe (it changes
+    os.environ); the relay plays events one at a time. Raises nothing for a bad event."""
+    global _JOB_SINK, _LOCAL_JOBS, _OUTCOME, _REPORT, _DIRECT_HUB_VOICES
+    keys = ("HEARWIRE_FROM_RELAY", "HEARWIRE_HUB_VOICES")
+    saved_env = {k: os.environ.get(k) for k in keys}
+    saved = (_JOB_SINK, _LOCAL_JOBS, _OUTCOME, _REPORT, _DIRECT_HUB_VOICES)
+    sink = []
+    _JOB_SINK, _LOCAL_JOBS, _OUTCOME, _REPORT = sink, 0, None, False
+    os.environ["HEARWIRE_FROM_RELAY"] = "1"
+    if hub_voices:
+        os.environ["HEARWIRE_HUB_VOICES"] = hub_voices if isinstance(hub_voices, str) else json.dumps(hub_voices)
+    else:
+        os.environ.pop("HEARWIRE_HUB_VOICES", None)
+    try:
+        if isinstance(d, dict):
+            with db_budget.event(log):
+                _handle_event(dict(d))
+    except Exception as e:
+        log(f"hook: ERROR {e!r}")
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        _JOB_SINK, _LOCAL_JOBS, _OUTCOME, _REPORT, _DIRECT_HUB_VOICES = saved
+    return sink
 
 
 if __name__ == "__main__":

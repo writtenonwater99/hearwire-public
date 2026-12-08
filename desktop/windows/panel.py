@@ -1436,24 +1436,6 @@ def pinned_debloat(tray, content, playback):
     return hover_reveal
 
 
-def pinned_note(tray, content, *, before):
-    """The pinned panel's bottom bar: one quiet PINNED note on the 16 px margin, nothing else."""
-    from tkinter import ttk
-    from .hero import Pill
-
-    theme = tray.root.theme
-    px = theme.px
-    footer = ttk.Frame(content, padding=(px(PANEL_MARGIN), px(4), px(PANEL_MARGIN), px(8)))
-    footer.pack(side="bottom", fill="x", before=before)
-    # A quiet note, not a shouty tag: regular 10 px muted text with gentle spacing.
-    note = Pill(footer, theme.hero_colors, "PINNED", fill="bg", ink="muted",
-                font=theme.text_font(10), pad=(px(6), px(2)), text_hook=glass_hook(theme))
-    note.canvas.accessible_name = "Pinned: Mute and Skip stay clickable"
-    note.canvas.pack(side="left")
-    content.pinned_note = note
-    return note
-
-
 def size_button(tray, parent, *, compact):
     mode = icon_button(tray, parent, "Compact view" if compact else "Expand view",
                        lambda: tray.set_compact(compact))
@@ -1838,10 +1820,7 @@ def render(tray, content, model):
     content.speaker_popup = None
     content.speaker_button = None
     content.pinned_note = None
-    if getattr(tray, "pinned", False):
-        if playback is not None:
-            pinned_note(tray, content, before=middle)
-    else:
+    if not getattr(tray, "pinned", False):
         footer = ttk.Frame(content, padding=(px(12), px(6), px(12), px(9)))
         # Pack the permanent controls before the elastic body so Tk always allocates their space.
         footer.pack(side="bottom", fill="x", before=middle)

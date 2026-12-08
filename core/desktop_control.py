@@ -13,8 +13,69 @@ from hub_store import GROUP_ID, skip_fresh, write
 
 RELAY_BEAT = "hearwire-relay-beat"
 RELAY_PLAYBACK = RELAY_BEAT + " playback-id-v1"
-RELAY_STALE_S = 12
 BARGE_TURN_TTL_S = 3
+
+
+def _stale_seconds(value, default=12.0):
+    """A relay staleness bound in seconds: a finite number from 3 to 300, else the default."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if 3 <= value <= 300 else default
+
+
+# The hub shell beats every 5 s. No beat for this long means the relay is half-dead (T0-2).
+RELAY_STALE_S = _stale_seconds(os.environ.get("HEARWIRE_RELAY_STALE_S"))
+RELAY_FIRST_BEAT_GRACE_S = 10.0   # the SSH ConnectTimeout: the first beat may follow the handshake
+
+
+class BeatWatchdog:
+    """Remembers the last relay beat in memory and calls on_stale once when none came in time.
+
+    The caller feeds beat() from the remote stderr stream and passes a callback that kills the SSH
+    child, so a connection whose tail went quiet ends and reconnects instead of staying half-dead."""
+
+    def __init__(self, on_stale, stale_s=None, *, grace_s=RELAY_FIRST_BEAT_GRACE_S, poll_s=None,
+                 clock=time.monotonic):
+        self.stale_s = RELAY_STALE_S if stale_s is None else float(stale_s)
+        self._on_stale = on_stale
+        self._clock = clock
+        self._poll_s = poll_s if poll_s is not None else max(0.05, min(1.0, self.stale_s / 8))
+        self._stop = threading.Event()
+        self._thread = None
+        self.beats = 0
+        self.fired = False
+        # Until the first beat the deadline also covers the SSH handshake.
+        self.last_beat = clock() + grace_s
+
+    def beat(self):
+        self.last_beat = self._clock()
+        self.beats += 1
+
+    def age(self):
+        return self._clock() - self.last_beat
+
+    def _watch(self):
+        while not self._stop.wait(self._poll_s):
+            if self.age() > self.stale_s:
+                self.fired = True
+                try:
+                    self._on_stale(self.age())
+                except Exception:
+                    pass
+                return
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._watch, name="relay beat watchdog", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(2)
+        return False
 
 
 def relay_heartbeat_fresh(root):

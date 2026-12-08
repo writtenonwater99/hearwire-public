@@ -77,14 +77,47 @@ STAGES = {
     "dictate_stt_locked": ("hub", "ms"),     # the recognizer's lock acquired
     "dictate_recognized": ("hub", "ms"),
     "dictate_responded": ("hub", "ms"),      # the reply was ready to send
+    # Reply-path stage split (Phase 0 latency harness). Names only: never the reply's words.
+    "hook_started": ("origin", "ms"),        # hook process start (the TTFA clock starts here)
+    "hook_booted": ("origin", "ms"),         # imports done, event parsed
+    "child_booted": ("origin", "ms"),        # the detached speak child is running
+    "shape_done": ("origin", "ms"),          # the shaper returned (or timed out / failed over)
+    "forwarded": ("origin", "ms"),           # handed to the local speaker or the hub
+    "hub_dispatched": ("hub", "ms"),         # the hub routed the line to its speaker
+    "first_synth_chunk": ("speaker", "ms"),  # the engine yielded its first audio chunk
+    "ducked": ("speaker", "ms"),             # other audio lowered before the cue
 }
-KINDS = frozenset(("opening", "needs", "speech", "final", "capture", "dictate", "utterance"))
+
+# Stage-name constants for the reply path, in pipeline order. Producers stamp these names only.
+STAGE_HOOK_STARTED = "hook_started"
+STAGE_HOOK_BOOTED = "hook_booted"
+STAGE_CHILD_BOOTED = "child_booted"
+STAGE_SHAPE_DONE = "shape_done"
+STAGE_FORWARDED = "forwarded"
+STAGE_HUB_DISPATCHED = "hub_dispatched"
+STAGE_RELAY_RECEIVED = "relay_received"
+STAGE_ENQUEUED = "speaker_enqueued"
+STAGE_PICKED = "speaker_picked"
+STAGE_FIRST_SYNTH_CHUNK = "first_synth_chunk"
+STAGE_OUTPUT_OPENED = "output_opened"
+STAGE_DUCKED = "ducked"
+STAGE_FIRST_CUE_WRITE = "cue_write"
+STAGE_FIRST_WORD_WRITE = "first_task_write"
+STAGE_FINISHED = "finished"
+REPLY_PATH = (STAGE_HOOK_STARTED, STAGE_HOOK_BOOTED, STAGE_CHILD_BOOTED, STAGE_SHAPE_DONE, STAGE_FORWARDED,
+              STAGE_HUB_DISPATCHED, STAGE_RELAY_RECEIVED, STAGE_ENQUEUED, STAGE_PICKED, STAGE_FIRST_SYNTH_CHUNK,
+              STAGE_OUTPUT_OPENED, STAGE_DUCKED, STAGE_FIRST_CUE_WRITE, STAGE_FIRST_WORD_WRITE, STAGE_FINISHED)
+assert set(REPLY_PATH) <= set(STAGES)
+
+KINDS = frozenset(("opening", "needs", "speech", "final", "capture", "dictate", "utterance", "bench"))
 LABELS = {
     "announce": frozenset(("none", "cue+name", "cue", "name", "skipped-addressed")),
     "outcome": frozenset(("played", "superseded", "obsolete", "skipped", "failed", "partial", "yielded",
                           "ok", "rejected", "408", "422", "503", "error")),
     "source": frozenset(("t3", "t3-no-complete", "terminal", "unknown")),
     "audio": frozenset(("wav", "m4a", "other")),
+    "route": frozenset(("local", "loopback-hub", "ssh-localhost")),
+    "length": frozenset(("xs", "s", "m", "l", "xl")),
 }
 NUMBERS = frozenset(("poll_s", "publish_attempts", "underruns", "repeat_trimmed", "chars",
                      "clip_s", "bytes", "status", "max_temperature", "segments",
@@ -120,6 +153,14 @@ INTERVALS = (
     ("speaker: first output to first task word", "first_output_write", "first_task_write"),
     ("total: complete to first task word", "source_complete", "first_task_write"),
     ("total: complete to picked", "source_complete", "speaker_picked"),
+    ("reply: hook boot", "hook_started", "hook_booted"),
+    ("reply: child boot", "hook_booted", "child_booted"),
+    ("reply: shape", "child_booted", "shape_done"),
+    ("reply: forward", "shape_done", "forwarded"),
+    ("reply: hub dispatch", "forwarded", "hub_dispatched"),
+    ("reply: enqueued to first synth chunk", "speaker_enqueued", "first_synth_chunk"),
+    ("reply: first synth chunk to first word", "first_synth_chunk", "first_task_write"),
+    ("reply: TTFA (hook start to first word)", "hook_started", "first_task_write"),
 )
 
 
@@ -331,7 +372,7 @@ def report(rows, out=sys.stdout):
     by_label = {}
     for entry in entries:
         head = [entry.get("kind", "?")]
-        for label in ("announce", "outcome", "source", "audio", "capture_id"):
+        for label in ("announce", "outcome", "source", "audio", "route", "length", "capture_id"):
             if label in entry:
                 head.append(f"{label}={entry[label]}")
         for label in ("status", "clip_s", "max_temperature", "model_ready_s"):

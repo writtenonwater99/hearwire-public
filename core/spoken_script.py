@@ -15,11 +15,14 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from language import detect_language, language_budget, normalize_language
@@ -31,6 +34,49 @@ DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CLAUDE_MODEL = "claude-haiku-5-5"
 MAX_SOURCE_CHARS = 16_000
 SHORT_DIRECT_CHARS = 240
+
+# Rollout flags (config.local.json key, or the env var, which wins). Both default off.
+#   speak_first_shape_behind: speak a deterministic lead sentence at once, shape only the rest behind it.
+#   shaper_parallel_race:     run whole-reply shaper candidates at once; first valid answer wins.
+# shaper_deadline_s bounds every race (default 2.5 s); a race that misses it falls back to the
+# deterministic script, so a slow model can never hold the reply.
+SPEAK_FIRST_FLAG, SPEAK_FIRST_ENV = "speak_first_shape_behind", "HEARWIRE_SPEAK_FIRST_SHAPE_BEHIND"
+PARALLEL_RACE_FLAG, PARALLEL_RACE_ENV = "shaper_parallel_race", "HEARWIRE_SHAPER_PARALLEL_RACE"
+DEADLINE_KEY, DEADLINE_ENV = "shaper_deadline_s", "HEARWIRE_SHAPER_DEADLINE_S"
+DEFAULT_SHAPER_DEADLINE_S = 2.5
+LEAD_MAX_CHARS = 240
+_TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
+
+
+def _flag(settings, key, env_name, env=None):
+    env = os.environ if env is None else env
+    raw = str(env.get(env_name) or "").strip().lower()
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    return (settings or {}).get(key) is True
+
+
+def speak_first_enabled(settings=None, env=None):
+    return _flag(settings, SPEAK_FIRST_FLAG, SPEAK_FIRST_ENV, env)
+
+
+def parallel_race_enabled(settings=None, env=None):
+    return _flag(settings, PARALLEL_RACE_FLAG, PARALLEL_RACE_ENV, env)
+
+
+def shaper_deadline(settings=None, env=None):
+    """Seconds a shaper race may take: env, then config, then 2.5 s; clamped to 0.2-30 s."""
+    env = os.environ if env is None else env
+    for raw in (env.get(DEADLINE_ENV), (settings or {}).get(DEADLINE_KEY)):
+        if raw is None or raw == "" or isinstance(raw, bool):
+            continue
+        try:
+            return min(30.0, max(0.2, float(raw)))
+        except (TypeError, ValueError):
+            continue
+    return DEFAULT_SHAPER_DEADLINE_S
 
 LANGUAGE_NAMES = {
     "en": "English",
@@ -531,7 +577,92 @@ def _subprocess_kwargs():
     return {}
 
 
-def _run_codex(system, user, *, model=DEFAULT_CODEX_MODEL, timeout=9.0, log=lambda _: None):
+class Cancelled(Exception):
+    """A shaper candidate stopped because another one won its race or the deadline passed."""
+
+
+class RaceCancel:
+    """Shared stop signal for one race. set() kills every process a candidate registered, at
+    once and from the caller's thread, so no loser outlives the race (or the hook process)."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._procs = []
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def register(self, proc):
+        with self._lock:
+            if not self._event.is_set():
+                self._procs.append(proc)
+                return
+        _kill_tree(proc)
+
+    def set(self):
+        with self._lock:
+            self._event.set()
+            procs, self._procs = self._procs, []
+        for proc in procs:
+            _kill_tree(proc)
+
+
+def _kill_tree(proc):
+    """Stop a shaper CLI and its children (codex and claude both run node under a launcher)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _run_proc(argv, *, input, timeout, env, cancel=None, cwd=None):
+    """subprocess.run for one shaper CLI. With `cancel` (a race), the CLI runs in its own process
+    group and is registered so the race can kill it the moment it loses."""
+    common = dict(text=True, encoding="utf-8", errors="replace", env=env, **_subprocess_kwargs())
+    if cwd is not None:
+        common["cwd"] = cwd
+    if cancel is None:
+        return subprocess.run(argv, input=input, capture_output=True, timeout=timeout, **common)
+    if cancel.is_set():
+        raise Cancelled()
+    if sys.platform == "win32":
+        common["creationflags"] = common.get("creationflags", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        common["start_new_session"] = True
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **common)
+    register = getattr(cancel, "register", None)
+    if register:
+        register(proc)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    except Exception:
+        _kill_tree(proc)
+        raise
+    if cancel.is_set() and proc.returncode != 0:
+        raise Cancelled()
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _run_codex(system, user, *, model=DEFAULT_CODEX_MODEL, timeout=9.0, log=lambda _: None, cancel=None):
     exe = _find_cli("codex")
     if not exe:
         return ""
@@ -539,7 +670,7 @@ def _run_codex(system, user, *, model=DEFAULT_CODEX_MODEL, timeout=9.0, log=lamb
     env = dict(os.environ, **{GUARD_ENV: "1"})
     try:
         with tempfile.TemporaryDirectory(prefix="hw-shape-") as empty_dir:
-            res = subprocess.run(
+            res = _run_proc(
                 [
                     exe,
                     "exec",
@@ -564,30 +695,28 @@ def _run_codex(system, user, *, model=DEFAULT_CODEX_MODEL, timeout=9.0, log=lamb
                     "-",
                 ],
                 input=prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=timeout,
                 env=env,
-                **_subprocess_kwargs(),
+                cancel=cancel,
             )
         text = (res.stdout or "").strip()
         if res.returncode == 0 and text:
             return text
         log(f"voice_shaper: codex rc={res.returncode}")
+    except Cancelled:
+        log("voice_shaper: codex stopped (race over)")
     except Exception as exc:
         log(f"voice_shaper: codex {type(exc).__name__}")
     return ""
 
 
-def _run_claude(system, user, *, model=DEFAULT_CLAUDE_MODEL, timeout=8.0, log=lambda _: None):
+def _run_claude(system, user, *, model=DEFAULT_CLAUDE_MODEL, timeout=8.0, log=lambda _: None, cancel=None):
     exe = _find_cli("claude")
     if not exe:
         return ""
     env = dict(os.environ, **{GUARD_ENV: "1"})
     try:
-        res = subprocess.run(
+        res = _run_proc(
             [
                 exe,
                 "-p",
@@ -601,24 +730,22 @@ def _run_claude(system, user, *, model=DEFAULT_CLAUDE_MODEL, timeout=8.0, log=la
                 system,
             ],
             input=user,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
             env=env,
-            **_subprocess_kwargs(),
+            cancel=cancel,
         )
         text = (res.stdout or "").strip()
         if res.returncode == 0 and text:
             return text
         log(f"voice_shaper: claude rc={res.returncode}")
+    except Cancelled:
+        log("voice_shaper: claude stopped (race over)")
     except Exception as exc:
         log(f"voice_shaper: claude {type(exc).__name__}")
     return ""
 
 
-def _run_local(system, user, settings, *, timeout=6.0, log=lambda _: None):
+def _run_local(system, user, settings, *, timeout=6.0, log=lambda _: None, cancel=None):
     try:
         url = summary_backend.loopback_url(settings.get("summary_url", summary_backend.LOCAL_URL))
         name = settings.get("voice_shaper_local_model") or settings.get("summary_model")
@@ -718,8 +845,6 @@ def shape_reply(raw_text, *, settings=None, source=None, title="", lang=None, lo
 
     backend = str(settings.get("voice_shaper_backend") or "auto").lower()
     timeout = float(settings.get("voice_shaper_timeout_s") or 9.0)
-    codex_model = str(settings.get("voice_shaper_model") or DEFAULT_CODEX_MODEL)
-    claude_model = str(settings.get("voice_shaper_claude_model") or DEFAULT_CLAUDE_MODEL)
 
     if backend == "deterministic" or settings.get("summary") == "off":
         out = deterministic_script(raw_text, profile, lang)
@@ -728,21 +853,29 @@ def shape_reply(raw_text, *, settings=None, source=None, title="", lang=None, lo
 
     system, user = _build_prompt(cleaned, profile, lang=lang, title=title)
     t0 = time.monotonic()
-    candidates = []
-    if backend == "local" or settings.get("summary") == "local":
-        candidates.append(("local", lambda: _run_local(system, user, settings, timeout=min(timeout, 6.0), log=log)))
-    elif _cloud_shaping_permitted(settings, source):
-        if backend == "codex":
-            candidates.append(("codex", lambda: _run_codex(system, user, model=codex_model, timeout=timeout, log=log)))
-        elif backend == "claude":
-            candidates.append(("claude", lambda: _run_claude(system, user, model=claude_model, timeout=timeout, log=log)))
-        else:
-            candidates.append(("codex", lambda: _run_codex(system, user, model=codex_model, timeout=timeout, log=log)))
-            if summary_backend.permitted(settings, source) or settings.get("summary") in (None, "claude"):
-                candidates.append(("claude", lambda: _run_claude(system, user, model=claude_model, timeout=min(timeout, 8.0), log=log)))
 
+    if parallel_race_enabled(settings):
+        deadline = shaper_deadline(settings)
+        candidates = _shaper_candidates(system, user, settings, source, timeout=deadline + 1.0, log=log)
+        name, validated = race_candidates(
+            candidates,
+            deadline_s=deadline,
+            accept=lambda out: validate_and_polish_output(out, source_cleaned=cleaned, profile=profile, lang=lang),
+            log=log,
+        )
+        if validated:
+            log(
+                f"voice_shaper: {name} kind={profile.kind} in={len(raw_text)} "
+                f"out={len(validated)} in {time.monotonic() - t0:.2f}s (race)"
+            )
+            return validated
+        fallback = deterministic_script(raw_text, profile, lang)
+        log(f"voice_shaper: fallback kind={profile.kind} in={len(raw_text)} out={len(fallback)} (race)")
+        return fallback
+
+    candidates = _shaper_candidates(system, user, settings, source, timeout=timeout, log=log)
     for name, runner in candidates:
-        raw_out = runner()
+        raw_out = runner(None)
         if not raw_out:
             continue
         validated = validate_and_polish_output(raw_out, source_cleaned=cleaned, profile=profile, lang=lang)
@@ -757,6 +890,183 @@ def shape_reply(raw_text, *, settings=None, source=None, title="", lang=None, lo
     fallback = deterministic_script(raw_text, profile, lang)
     log(f"voice_shaper: fallback kind={profile.kind} in={len(raw_text)} out={len(fallback)}")
     return fallback
+
+
+def _cancel_kw(cancel):
+    # Only a race passes cancel=, so the serial path calls each runner exactly as it always has.
+    return {} if cancel is None else {"cancel": cancel}
+
+
+def _shaper_candidates(system, user, settings, source, *, timeout, log):
+    """[(name, runner(cancel))] in the serial path's priority order; [] when no model may shape."""
+    backend = str(settings.get("voice_shaper_backend") or "auto").lower()
+    codex_model = str(settings.get("voice_shaper_model") or DEFAULT_CODEX_MODEL)
+    claude_model = str(settings.get("voice_shaper_claude_model") or DEFAULT_CLAUDE_MODEL)
+    if backend == "deterministic" or settings.get("summary") == "off":
+        return []
+    # The runners are looked up at call time so a replaced _run_codex (tests, a future backend) is used.
+    codex = ("codex", lambda cancel: _run_codex(system, user, model=codex_model, timeout=timeout, log=log,
+                                                **_cancel_kw(cancel)))
+    if backend == "local" or settings.get("summary") == "local":
+        return [("local", lambda cancel: _run_local(system, user, settings, timeout=min(timeout, 6.0), log=log,
+                                                     **_cancel_kw(cancel)))]
+    if not _cloud_shaping_permitted(settings, source):
+        return []
+    if backend == "codex":
+        return [codex]
+    if backend == "claude":
+        return [("claude", lambda cancel: _run_claude(system, user, model=claude_model, timeout=timeout, log=log,
+                                                       **_cancel_kw(cancel)))]
+    out = [codex]
+    if summary_backend.permitted(settings, source) or settings.get("summary") in (None, "claude"):
+        out.append(("claude", lambda cancel: _run_claude(system, user, model=claude_model, timeout=min(timeout, 8.0),
+                                                          log=log, **_cancel_kw(cancel))))
+    return out
+
+
+def race_candidates(candidates, *, deadline_s, accept, log=lambda _: None):
+    """Run every candidate at once; the first output `accept` turns into non-empty text wins.
+
+    Returns (name, text), or (None, "") when none is valid by `deadline_s`. Every loser (and every
+    candidate still running at the deadline) is killed before this returns. Daemon threads, not a
+    ThreadPoolExecutor: the executor joins its workers at exit, so one stuck network read could hold
+    the hook child open after it has already spoken."""
+    if not candidates:
+        return None, ""
+    cancel = RaceCancel()
+    results = queue.Queue()
+
+    def work(name, runner):
+        try:
+            out = runner(cancel)
+        except Exception as exc:
+            if not cancel.is_set():
+                log(f"voice_shaper: {name} {type(exc).__name__}")
+            out = ""
+        results.put((name, out))
+
+    threads = [threading.Thread(target=work, args=(name, runner), name=f"shaper-{name}", daemon=True)
+               for name, runner in candidates]
+    for thread in threads:
+        thread.start()
+    end = time.monotonic() + max(0.0, float(deadline_s))
+    pending = len(candidates)
+    try:
+        while pending:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                name, out = results.get(timeout=remaining)
+            except queue.Empty:
+                break
+            pending -= 1
+            text = accept(out) if out else ""
+            if text:
+                return name, text
+            if out:
+                log(f"voice_shaper: {name} output rejected (race)")
+        if pending:
+            log(f"voice_shaper: race deadline {float(deadline_s):.1f}s passed with {pending} still running")
+        return None, ""
+    finally:
+        cancel.set()
+        # Killed CLIs end their threads in milliseconds; a short join lets them remove their temp
+        # directories before the hook child exits. A thread stuck in a loopback read is left behind.
+        stop = time.monotonic() + 0.2
+        for thread in threads:
+            thread.join(max(0.0, stop - time.monotonic()))
+
+
+# -- Speak first, shape behind -----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SpeakFirstPlan:
+    lead: str          # spoken at once: the first sentence of the deterministic script
+    rest: str          # deterministic remainder, the fallback tail
+    lang: str
+    profile: TurnProfile
+    cleaned: str
+
+
+def speak_first_plan(raw_text, *, settings=None, source=None, lang=None):
+    """The lead to speak now and the fallback remainder, or None when the whole reply should be
+    shaped as before: short turns, no model allowed to shape, or a one-sentence script (nothing to
+    hide behind the lead)."""
+    settings = settings or {}
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    profile = classify_turn(raw_text)
+    if profile.kind in ("empty", "conversational_short"):
+        return None
+    cleaned = preclean(raw_text)
+    if not cleaned:
+        return None
+    lang = normalize_language(lang) if lang else detect_language(
+        speakability.detection_text(cleaned), settings.get("language", "en")
+    )
+    if not _shaper_candidates("", "", settings, source, timeout=1.0, log=lambda _: None):
+        return None
+    sents = [x.strip() for x in speakability.sentences(deterministic_script(raw_text, profile, lang)) if x.strip()]
+    if len(sents) < 2:
+        return None
+    lead = sents[0]
+    if len(lead) > language_budget(LEAD_MAX_CHARS, lang):
+        lead = speakability.truncate_speakable(lead, LEAD_MAX_CHARS, lang)
+    rest = " ".join(sents[1:]).strip()
+    if not lead or not rest:
+        return None
+    return SpeakFirstPlan(lead=lead, rest=rest, lang=lang, profile=profile, cleaned=cleaned)
+
+
+def _build_tail_prompt(plan, title=""):
+    system, user = _build_prompt(plan.cleaned, plan.profile, lang=plan.lang, title=title)
+    heard = (
+        "The listener has ALREADY heard this opening sentence spoken aloud:\n"
+        f"<already_heard>\n{plan.lead}\n</already_heard>\n"
+        "Continue straight on from it: voice ONLY the rest of the reply. Do not repeat, rephrase, or "
+        "re-introduce the opening sentence, and do not greet or recap. Start with the next new point.\n"
+    )
+    return system, heard + user
+
+
+_WORD_RE = re.compile(r"\w+", re.U)
+
+
+def _drop_repeated_lead(text, lead):
+    """Remove a first sentence that only restates the lead (the tail prompt forbids it; models slip)."""
+    sents = [x.strip() for x in speakability.sentences(text) if x.strip()]
+    lead_words = set(_WORD_RE.findall(lead.lower()))
+    while sents and lead_words:
+        words = set(_WORD_RE.findall(sents[0].lower()))
+        if not words or len(words & lead_words) / len(words | lead_words) < 0.6:
+            break
+        sents.pop(0)
+    return " ".join(sents).strip()
+
+
+def shape_remainder(plan, *, settings=None, source=None, title="", log=lambda _: None, deadline_s=None):
+    """The tail for a lead already spoken: raced shaper candidates under one deadline, else the
+    deterministic remainder. Never empty for a plan from speak_first_plan."""
+    settings = settings or {}
+    deadline = shaper_deadline(settings) if deadline_s is None else float(deadline_s)
+    system, user = _build_tail_prompt(plan, title)
+    t0 = time.monotonic()
+
+    def accept(out):
+        polished = validate_and_polish_output(out, source_cleaned=plan.cleaned, profile=plan.profile, lang=plan.lang)
+        tail = _drop_repeated_lead(polished, plan.lead) if polished else ""
+        return tail if len(tail.split()) >= 4 or (plan.lang in ("zh", "ja") and tail) else ""
+
+    name, tail = race_candidates(
+        _shaper_candidates(system, user, settings, source, timeout=deadline + 1.0, log=log),
+        deadline_s=deadline, accept=accept, log=log,
+    )
+    if tail:
+        log(f"voice_shaper: {name} tail kind={plan.profile.kind} out={len(tail)} in {time.monotonic() - t0:.2f}s")
+        return tail
+    log(f"voice_shaper: tail fallback kind={plan.profile.kind} out={len(plan.rest)} in {time.monotonic() - t0:.2f}s")
+    return plan.rest
 
 
 # -- Dynamic start-of-turn action-plan confirmations (daemon-only, never inside hook/) --

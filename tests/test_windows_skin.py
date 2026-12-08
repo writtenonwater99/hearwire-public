@@ -582,10 +582,10 @@ def test_panel_copy_never_names_the_voice_and_pinned_note_is_quiet():
         assert loud not in heading
     assert '"Tap to stop and review"' in heading and '"Tap to stop"' in heading
     assert captions.PLACEHOLDER_TEXT == "Captions appear here" and captions.PLACEHOLDER_SIZE == 12
-    # Build 11: the PINNED note lives in the pinned bottom bar, never in the hero icon row.
+    # The pinned panel stays clean without a bottom "PINNED" badge or hero-row tag.
     assert '"PINNED"' not in inspect.getsource(panel.output_controls)
-    note = inspect.getsource(panel.pinned_note)
-    assert '"PINNED"' in note and "theme.text_font(10)" in note and "mono_font" not in note
+    assert '"PINNED"' not in inspect.getsource(panel.render)
+    assert not hasattr(panel, "pinned_note")
     # A pinned heading ends without a closing rule; the rule itself is one physical pixel.
     assert 'if not getattr(tray, "pinned", False):' in heading
     from pathlib import Path

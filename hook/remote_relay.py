@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 import json
 import os
 import queue
+import random
 from shlex import quote
 from pathlib import Path
 import socket
@@ -19,7 +20,9 @@ from auxiliary_log import append_log
 
 sys.path.insert(0, str(routing.ROOT))
 from hub_store import GROUP_ID, SKIP_TTL_S, remote_command, skip_fresh
-from desktop_control import RELAY_BEAT, RELAY_PLAYBACK, speaker_hold, speaker_skip, relay_presence
+from desktop_control import (RELAY_BEAT, RELAY_PLAYBACK, RELAY_STALE_S, RELAY_FIRST_BEAT_GRACE_S, BeatWatchdog,
+                             _stale_seconds,
+                             speaker_hold, speaker_skip, relay_presence)
 import talkback
 import inbox_relay
 import desktop_policy
@@ -50,19 +53,32 @@ LEGACY_SKIP_CHECK = (
     "at = event.get('_spooled_at') if is_skip else None; now = time.time(); "
     f"sys.exit(is_skip and not (type(at) in (int, float) and now - {SKIP_TTL_S} < at <= now + 1))"
 )
+# The legacy event tail runs as three supervised children of one remote shell, so no part of it can
+# outlive the rest (T0-2). The shell itself only waits, which lets its HUP/INT/TERM traps fire at once:
+#   reader  `tail -F events.jsonl | while read`. GNU tail gets --pid=<shell>, so it exits within a
+#           second of the shell even after a SIGKILL. Its PID is kept for the other two.
+#   beat    one heartbeat every 5 s on stderr. A write failure on stderr (the client is gone) ends it
+#           at once; touch errors end it only after three in a row. When it ends it stops the reader.
+#   dog     every 2 s: the shell, its parent (sshd's session) and the beat must be alive, and this
+#           connection must still hold the device's lease (relay-live/<device>.events; a reconnect
+#           takes it over, so a silently dropped connection is reaped on the next connect). Every 16 s
+#           the beat must have touched its stamp (catches a stopped or hung beat). Otherwise it kills
+#           the beat and the reader.
+# Tests replace `tail`, `sleep` and `command` with shell functions, so those names are used exactly as
+# before and `tail` still receives exactly "-n 0 -F events.jsonl" when it is not GNU tail.
+_LIVE = "relay-live"
 TAIL = (f"umask 077; mkdir -p {quote(routing.directory)} && cd {quote(routing.directory)} && touch events.jsonl || exit 1; "
-        # One heartbeat every 5 s marks this relay connected (the tray app reads it); every sixth
-        # beat also asks for the device signals the speech policy has switched on.
-        f"mkdir -p seen bound-followers-v1 || exit 1; (n=0; while echo {RELAY_BEAT} >&2 "
-        f"&& touch {quote('seen/' + ME)} {quote('bound-followers-v1/' + ME)}; do "
-        'if [ $((n % 6)) -eq 0 ]; then case "$(cat policy-active 2>/dev/null)" in '
-        '"1 activity") echo "hearwire-policy-tick activity" >&2 ;; '
-        '"1 headphones") echo "hearwire-policy-tick headphones" >&2 ;; '
-        '"1 activity headphones") echo "hearwire-policy-tick activity headphones" >&2 ;; '
-        'esac; fi; if [ -f wake-monitor ] && [ -n "$(find wake-monitor -mmin -1 -print 2>/dev/null)" ]; then '
-        f'echo {quote(RELAY_PLAYBACK)} >&2; echo "hearwire-wake-tick" >&2; fi; n=$((n+1)); sleep 5; done) & beat=$!; '
-        "trap 'kill \"$beat\" 2>/dev/null' 0; trap 'exit 1' HUP INT TERM; "
-        "tail -n 0 -F events.jsonl | while IFS= read -r line; do "
+        f"mkdir -p seen bound-followers-v1 {_LIVE} || exit 1; "
+        f"me=$$; pp=$PPID; st={_LIVE}/$me; own={quote(_LIVE + '/' + ME + '.events')}; beat=; dog=; reader=; "
+        'kill -0 "$pp" 2>/dev/null || pp=$me; '
+        'echo "$me" > "$own" && : > "$st" && : > "$st.ref" || exit 1; '
+        'hw_gone() { t=; read -r t 2>/dev/null < "$st.tail"; kill $t $reader 2>/dev/null; }; '
+        'hw_stop() { trap - EXIT HUP INT TERM; kill $dog $beat 2>/dev/null; hw_gone; o=; read -r o 2>/dev/null < "$own"; '
+        '[ "$o" != "$me" ] || rm -f "$own"; rm -f "$st" "$st.ref" "$st.tail"; }; '
+        "trap hw_stop EXIT; trap 'exit 1' HUP INT TERM; "
+        # GNU getopt permutes, so --pid may follow the file name (skipped under POSIXLY_CORRECT).
+        'p=; [ -z "$POSIXLY_CORRECT" ] && tail --pid=$me --version >/dev/null 2>&1 && p=--pid=$me; exec 3<&0; '
+        '{ tail -n 0 -F events.jsonl $p <&3 3<&- & echo $! > "$st.tail"; wait; } | while IFS= read -r line; do '
         "case \"$line\" in *'\"control\": \"skip\"'*|*'\"control\":\"skip\"'*) "
         'if command -v python3 >/dev/null; then py=python3; else py="$HOME/hearwire/.venv/bin/python"; fi; '
         f'printf "%s\\n" "$line" | "$py" -c {quote(LEGACY_SKIP_CHECK)} 2>/dev/null '
@@ -73,10 +89,33 @@ TAIL = (f"umask 077; mkdir -p {quote(routing.directory)} && cd {quote(routing.di
         'owner=$(cat speaker 2>/dev/null || echo unassigned); '
         'if [ -f muted ]; then owner=muted; elif [ "$owner" != muted ] && [ -f policy-active ]; then owner=policy; '
         'elif [ "$owner" = policy ]; then owner=:policy; fi; '
-        """printf '%s %s\\n' "$owner" "$line"; done""")
+        """printf '%s %s\\n' "$owner" "$line"; done & reader=$!; exec 3<&-; """
+        # One heartbeat every 5 s marks this relay connected (the tray app reads it); every sixth
+        # beat also asks for the device signals the speech policy has switched on.
+        '(f=0; n=0; while kill -0 "$me" 2>/dev/null; do '
+        f"echo {RELAY_BEAT} >&2 || break; "
+        f'if touch {quote("seen/" + ME)} {quote("bound-followers-v1/" + ME)} "$st" 2>/dev/null; then f=0; '
+        'else f=$((f+1)); [ "$f" -lt 3 ] || break; fi; '
+        'if [ $((n % 6)) -eq 0 ]; then case "$(cat policy-active 2>/dev/null)" in '
+        '"1 activity") echo "hearwire-policy-tick activity" >&2 ;; '
+        '"1 headphones") echo "hearwire-policy-tick headphones" >&2 ;; '
+        '"1 activity headphones") echo "hearwire-policy-tick activity headphones" >&2 ;; '
+        'esac; fi; if [ -f wake-monitor ] && [ -n "$(find wake-monitor -mmin -1 -print 2>/dev/null)" ]; then '
+        f'echo {quote(RELAY_PLAYBACK)} >&2; echo "hearwire-wake-tick" >&2; fi; n=$((n+1)); sleep 5 >/dev/null 2>&1; done; hw_gone) & beat=$!; '
+        '(i=0; while sleep 2 >/dev/null 2>&1; do '
+        'kill -0 "$me" 2>/dev/null && kill -0 "$pp" 2>/dev/null && kill -0 "$beat" 2>/dev/null || break; '
+        'o=; read -r o 2>/dev/null < "$own"; [ "$o" = "$me" ] || break; '
+        'i=$((i+1)); [ "$i" -lt 8 ] && continue; i=0; [ "$st" -nt "$st.ref" ] || break; touch "$st.ref" 2>/dev/null; '
+        'done; kill -9 "$beat" 2>/dev/null; hw_gone) & dog=$!; '
+        'wait "$reader"')
 # Talk-back: messages for sessions on this machine. Each record names its machine in "to".
+# GNU tail exits with sshd's session process (--pid); elsewhere a guard subshell does the same.
 INBOX_TAIL = (f"umask 077; mkdir -p {quote(routing.directory)} && cd {quote(routing.directory)} && touch inbox.jsonl || exit 1; "
-              "exec tail -n 0 -F inbox.jsonl")
+              'pp=$PPID; kill -0 "$pp" 2>/dev/null || pp=$$; '
+              'if [ -z "$POSIXLY_CORRECT" ] && tail --pid=$$ --version >/dev/null 2>&1; then exec tail --pid="$pp" -n 0 -F inbox.jsonl; fi; '
+              'tail -n 0 -F inbox.jsonl & t=$!; '
+              '(while kill -0 "$pp" 2>/dev/null && kill -0 "$t" 2>/dev/null; do sleep 5 >/dev/null 2>&1; done; kill "$t" 2>/dev/null) & g=$!; '
+              """trap 'kill "$t" "$g" 2>/dev/null' EXIT; trap 'exit 1' HUP INT TERM; wait "$t\"""")
 
 
 def log(msg):
@@ -178,17 +217,21 @@ def control(d, now, *, local=False):
         log(f"control: {e!r}")
 
 
+_COUNT_LOCK = threading.Lock()
+
+
 def count_drop(counts, reason, state, now, amount=1):
     """Tally one dropped line; log the tallies at most once a minute, and only if they moved."""
-    counts[reason] = counts.get(reason, 0) + amount
-    if now - state.get("at", 0) >= COUNT_LOG_S and counts != state.get("last"):
-        log("dropped " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-        state["at"], state["last"] = now, dict(counts)
+    with _COUNT_LOCK:
+        counts[reason] = counts.get(reason, 0) + amount
+        if now - state.get("at", 0) >= COUNT_LOG_S and counts != state.get("last"):
+            log("dropped " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+            state["at"], state["last"] = now, dict(counts)
 
 
-def stderr_lines(p, ssh):
-    """The remote heartbeat stream, read once: every line goes to the caller (relay presence), and a
-    copy feeds the speech-policy reporter."""
+def stderr_lines(p, ssh, beat=None):
+    """The remote heartbeat stream, read once: every line goes to the caller (relay presence), a
+    copy feeds the speech-policy reporter, and each beat line also calls beat() (the watchdog)."""
     stream = getattr(p, "stderr", None)
     if stream is None:
         return
@@ -205,6 +248,8 @@ def stderr_lines(p, ssh):
                                 playback=playback)
     try:
         for line in stream:
+            if beat is not None and line.rstrip() in (RELAY_BEAT, RELAY_PLAYBACK):
+                beat()
             if line.rstrip() != "hearwire-wake-tick":
                 copies.put(line)
             elif not wake_pending.is_set():
@@ -249,6 +294,76 @@ def _win_run_opts():
     return {}
 
 
+FIRST_BEAT_GRACE_S = RELAY_FIRST_BEAT_GRACE_S
+
+
+def relay_stale_s(settings=None):
+    """No beat for this long ends the connection (settings relay_stale_s, env HEARWIRE_RELAY_STALE_S)."""
+    settings = routing.settings if settings is None else settings
+    return _stale_seconds(settings.get("relay_stale_s"), RELAY_STALE_S)
+
+
+def _kill(p):
+    kill = getattr(p, "kill", None)
+    if kill is not None:
+        try:
+            kill()
+        except OSError:
+            pass
+
+
+def _stale_killer(p):
+    def on_stale(age):
+        log(f"relay: no heartbeat for {age:.1f}s; dropping the connection")
+        _kill(p)
+    return on_stale
+
+
+def remote_records(stream):
+    """Remote tail lines as (is_control, voice line, line), the shape playback_lines reads ahead.
+
+    A hub voice line belongs to the line after it, so the pair stays together."""
+    from voices import HUB_VOICES_LINE
+
+    voices = None
+    for raw in stream:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(HUB_VOICES_LINE + " "):
+            voices = line
+            continue
+        _, _, body = line.partition(" ")
+        yield '"Control"' in body and _is_control(body), voices, line
+        voices = None
+
+
+def _is_control(body):
+    try:
+        record = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("hook_event_name") == "Control"
+
+
+def priority_controls(counts, state, *, local=False):
+    """Handle a Control line on the reader thread, before speech queued behind a slow hook child.
+
+    Returns True when the line was consumed (handled or dropped); anything else stays queued."""
+    def handle(line):
+        line = line.strip()
+        now = time.time()
+        script, d = decide(line, now, local=local)
+        if script is None:
+            count_drop(counts, d, state, now)
+            return True
+        if script != "control":
+            return False
+        control(d, now, local=local)
+        return True
+    return handle
+
+
 def relay_once(counts=None, state=None):
     metadata = dict(name=routing.settings.get("device_name") or socket.gethostname(),
                     platform=routing.machine_platform(), form=routing.settings.get("device_form") or routing.machine_form())
@@ -258,11 +373,23 @@ def relay_once(counts=None, state=None):
         command = remote_command(routing.directory, "register", json.dumps([ME, metadata["name"], metadata["platform"], metadata["form"]]))
         subprocess.run([*SSH, HOST, command], input=(routing.ROOT / "core" / "hub_store.py").read_bytes(),
                        check=True, timeout=30, **_win_run_opts())
-    with (tail("tail-events", TAIL, subprocess.PIPE) as p,
-          relay_presence(routing.ROOT, stderr_lines(p, [*SSH, HOST]),
-                         peer=[HOST, relay_client.enabled(routing.settings), routing.directory])):
-        log(f"connected to {HOST}")
-        play_events(p.stdout, counts, state)
+    counts = {} if counts is None else counts
+    state = {} if state is None else state
+    with tail("tail-events", TAIL, subprocess.PIPE) as p:
+        watchdog = BeatWatchdog(_stale_killer(p), relay_stale_s(), grace_s=FIRST_BEAT_GRACE_S)
+        with (relay_presence(routing.ROOT, stderr_lines(p, [*SSH, HOST], watchdog.beat),
+                             peer=[HOST, relay_client.enabled(routing.settings), routing.directory]),
+              watchdog):
+            log(f"connected to {HOST}")
+            stop = threading.Event()
+            lines = playback_lines(remote_records(p.stdout), stop, counts, state,
+                                   priority=priority_controls(counts, state))
+            with closing(lines):
+                try:
+                    play_events(lines, counts, state)
+                except BaseException:
+                    _kill(p)    # the reader thread is blocked on stdout until the child ends
+                    raise
     return p.wait()
 
 
@@ -308,8 +435,11 @@ _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
 
 
-def playback_lines(records, stop, counts, state, *, limit=LOCAL_BACKLOG):
-    """Read ahead independently of hook children, keeping each voice choice with its event."""
+def playback_lines(records, stop, counts, state, *, limit=LOCAL_BACKLOG, priority=None):
+    """Read ahead independently of hook children, keeping each voice choice with its event.
+
+    With priority, a control line is offered to priority(line) on the reader thread first; a line
+    it consumes never waits behind queued speech."""
     mailbox = threading.Condition()
     pending = deque()
     dropped = 0
@@ -321,6 +451,12 @@ def playback_lines(records, stop, counts, state, *, limit=LOCAL_BACKLOG):
         try:
             with closing(records) as source:
                 for item in source:
+                    if priority is not None and item[0]:
+                        try:
+                            if priority(item[2]):
+                                continue
+                        except Exception as exc:
+                            log(f"priority control: {exc!r}")
                     with mailbox:
                         if len(pending) == limit:
                             oldest = next((i for i, record in enumerate(pending) if not record[0]), None)
@@ -367,7 +503,8 @@ def relay_local(counts, state, *, stop=None):
     if stop is None:
         stop = threading.Event()
     try:
-        with closing(playback_lines(local_events(root, reports, stop), stop, counts, state)) as lines:
+        with closing(playback_lines(local_events(root, reports, stop), stop, counts, state,
+                                    priority=priority_controls(counts, state, local=True))) as lines:
             play_events(lines, counts, state, local=True)
     finally:
         reports.put(None)
@@ -418,6 +555,70 @@ def _enqueue_progress_in_process(spool, event, hub_voices_json):
     name = f"2-{hook_storage.queue_name(time.time_ns())}.json"
     with hook_storage.atomic_writer(spool / name) as f:
         json.dump(job, f)
+    return True
+
+
+IN_PROCESS_EVENTS = ("Stop", "Notification")
+_SPEAK_LOCK = threading.Lock()
+_SPEAK_MODULE = None
+
+
+def in_process_dispatch_enabled(settings=None):
+    """Canary flag relay_in_process_dispatch (default off): run relayed Stop and Notification
+    hooks inside this process instead of starting speak.py for each one."""
+    settings = routing.settings if settings is None else settings
+    return settings.get("relay_in_process_dispatch") is True
+
+
+def _speak_module():
+    global _SPEAK_MODULE
+    if _SPEAK_MODULE is None:
+        import speak
+        if os.path.realpath(getattr(speak, "__file__", "")) != os.path.realpath(SPEAK):
+            raise ImportError("speak resolves to another file")
+        _SPEAK_MODULE = speak
+    return _SPEAK_MODULE
+
+
+def _dispatch_in_process(script, d, choice):
+    """Run one relayed Stop or Notification through speak.main() in this process (T0-3).
+
+    Returns False, before anything is spoken, when this event must take the subprocess path:
+    the flag is off, the event is another kind, or the Stop would call the reply shaper (which can
+    block for seconds; the child path keeps its 20 s kill). An error once speak.main() has started
+    is logged and not retried, as speak.py's own entry point does, so nothing is spoken twice."""
+    if (script != SPEAK or d.get("version") == 1 or d.get("hook_event_name") not in IN_PROCESS_EVENTS
+            or not in_process_dispatch_enabled() or routing.settings.get("local_speaker") is False):
+        return False
+    if (d["hook_event_name"] == "Stop" and "_spoken_script" not in d
+            and routing.settings.get("voice_shaper") == "adaptive"):
+        return False
+    from voices import HUB_VOICES_ENV
+
+    speak = _speak_module()   # an ImportError here falls back to the child
+    event = json.loads(json.dumps(d))   # the same copy a child would read from stdin
+    with _SPEAK_LOCK:
+        saved = {k: os.environ.get(k) for k in ("HEARWIRE_FROM_RELAY", HUB_VOICES_ENV)}
+        read_event = speak.read_event
+        try:
+            os.environ["HEARWIRE_FROM_RELAY"] = "1"
+            os.environ.pop(HUB_VOICES_ENV, None)
+            if choice:
+                os.environ[HUB_VOICES_ENV] = choice
+            speak._OUTCOME, speak._LOCAL_JOBS, speak._REPORT = None, 0, False
+            speak._DIRECT_HUB_VOICES = None
+            speak.read_event = lambda *args, **kwargs: event
+            try:
+                speak.main()
+            except Exception as exc:
+                log(f"in-process {d['hook_event_name']}: {exc!r}")
+        finally:
+            speak.read_event = read_event
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
     return True
 
 
@@ -475,6 +676,12 @@ def play_events(lines, counts=None, state=None, *, local=False):
                         continue
                 except Exception as exc:
                     log(f"in-process progress enqueue fallback: {exc!r}")
+            if subprocess.run is _REAL_SUBPROCESS_RUN:
+                try:
+                    if _dispatch_in_process(script, d, choice):
+                        continue
+                except Exception as exc:
+                    log(f"in-process dispatch fallback: {exc!r}")
             try:
                 subprocess.run([sys.executable, script] + (["event"] if d.get("version") == 1 else []), input=json.dumps(d), encoding="utf-8", timeout=20,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -606,16 +813,30 @@ def catalog_loop():
         time.sleep(CATALOG_EVERY_S)
 
 
+RECONNECT_FIRST_S = 0.25
+RECONNECT_MAX_S = 60.0
+RECONNECT_STEADY_S = 60    # a connection that lasted this long resets the backoff
+
+
+def reconnect_delay(backoff, lived_s):
+    """(sleep now, next backoff). The first retry after a long-lived connection comes in 250 ms;
+    quick failures double up to a minute. Jitter of up to +25 % spreads reconnecting machines."""
+    if lived_s > RECONNECT_STEADY_S:
+        backoff = RECONNECT_FIRST_S
+    delay = backoff * random.uniform(1.0, 1.25)
+    return delay, min(backoff * 2, RECONNECT_MAX_S)
+
+
 def inbox_loop():
-    done, backoff = deque(maxlen=500), 5
+    done, backoff = deque(maxlen=500), RECONNECT_FIRST_S
     while True:
         started = time.time()
         try:
             log(f"inbox: connection ended rc={inbox_once(done)}")
         except Exception as e:
             log(f"inbox error {type(e).__name__}")
-        backoff = 5 if time.time() - started > 60 else min(backoff * 2, 60)
-        time.sleep(backoff)
+        delay, backoff = reconnect_delay(backoff, time.time() - started)
+        time.sleep(delay)
 
 
 def single_instance(path=None):
@@ -661,7 +882,7 @@ def main():
         t3_adapter.watch(routing.settings, talkback.speak_reply, log)
     except Exception as e:     # speech for hooked agents must not depend on the watcher
         log(f"t3watch: not started: {e!r}")
-    backoff = 5
+    backoff = RECONNECT_FIRST_S
     while True:
         started = time.time()
         try:
@@ -669,8 +890,8 @@ def main():
             log(f"connection ended rc={rc}")
         except Exception as e:  # never die; systemd would restart us anyway
             log(f"relay error {e!r}")
-        backoff = 5 if time.time() - started > 60 else min(backoff * 2, 60)
-        time.sleep(backoff)
+        delay, backoff = reconnect_delay(backoff, time.time() - started)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":

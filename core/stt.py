@@ -240,6 +240,8 @@ class SpeechToText:
         self.idle_unload_s = _idle_timeout(idle_unload_s)
         self._timer = None
         self._last_activity = None
+        self._prewarm_guard = threading.Lock()
+        self._prewarm_thread = None
 
     @property
     def _whisper(self):            # the English model, as earlier callers and tests know it
@@ -333,6 +335,39 @@ class SpeechToText:
                     self._load_locked(self.language)
                 finally:
                     self._activity_locked()
+
+    def prewarm_async(self):
+        """Start prewarm() on a background thread and return at once.
+
+        For "the user is about to speak" signals (mic opened, wake claim), so the ~1 s cold load
+        overlaps the speech instead of following it. Idempotent: True when a warm-up thread was
+        started; False when one is already running, the model is loaded and the decoder idle
+        (only the idle timer is refreshed), the decoder is closing, or idle unload is 0
+        (low_resource: nothing can be retained, so warming would only cost memory)."""
+        if not self.idle_unload_s or self._closing.is_set():
+            return False
+        with self._prewarm_guard:
+            if self._prewarm_thread is not None and self._prewarm_thread.is_alive():
+                return False
+            if self._models and self._lock.acquire(blocking=False):
+                try:   # already warm: keep it resident for the clip that follows
+                    self._activity_locked()
+                finally:
+                    self._lock.release()
+                return False
+            thread = self._prewarm_thread = threading.Thread(target=self._prewarm_quietly,
+                                                             name="Hearwire STT prewarm", daemon=True)
+            thread.start()
+            return True
+
+    def _prewarm_quietly(self):
+        try:
+            self.prewarm()
+        except Exception as exc:   # the real recognition reports a missing model; never a clip's data
+            try:
+                print(f"STT prewarm: {type(exc).__name__}", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
 
     def last_timing(self):
         """Metadata for this thread's latest recognition: lock_wait_s, model_ready_s, recognize_s,

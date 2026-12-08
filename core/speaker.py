@@ -112,7 +112,16 @@ DEFAULTS = dict(engine="pocket", pocket_voice="voices/bella.safetensors", pocket
                 switch_cue_file="",    # a WAV of your own (PCM16, mono or stereo, 24 kHz); replaces the style
                 switch_name=True, switch_name_agent_voice=True, switch_name_words=2, switch_name_pause_ms=200,
                 spoken_log=False,
-                output_gain_db=0.0)    # final level with a soft ceiling; a machine sets its own in config.local.json
+                output_gain_db=0.0,    # final level with a soft ceiling; a machine sets its own in config.local.json
+                # Latency work (each behind its own flag; see Speaker._open, InterruptWatch, pcm_cache.py):
+                speaker_warm_stream=False,   # keep the output stream open between back-to-back lines...
+                speaker_warm_ttl_s=8.0,      # ...for this long after the last one, then close it
+                interrupt_watch=True,        # barge/flush/skip/hold reach playback through a file watcher
+                pcm_cache_enabled=False,     # keep synthesized notices, permission lines and thread names
+                pcm_cache_max_mb=32,
+                pcm_cache_max_chars=120,     # only short, repeating lines are cached
+                ack_earcon=False,            # a soft tone the moment a final reply is picked up
+                ack_earcon_gain=0.06)
 
 
 def biquad(kind, f0, gain_db, q, sr=SR):
@@ -1365,6 +1374,114 @@ def _put_back(name, job):
     write(Path(SPOOL) / name, json.dumps(job))
 
 
+PCM_CACHE_DIR = os.path.join(HERE, "pcm-cache")
+INTERRUPT_SAFETY_S = 0.25       # with a watcher, the control files are still re-read this often
+INTERRUPT_SLICE = SR // 50      # 20 ms writes while the watcher runs (40 ms without it)
+FADE_S = 0.006                  # fast fade on a cut, used only when the device buffer is this short:
+FADE_MAX_LATENCY_S = 0.025      # a longer buffer is aborted (instant, may click) instead of drained
+
+
+class InterruptWatch:
+    """Turns changes in the control directory (barge, flush, skip, hold, stop) into an
+    in-memory Event, so playback checks a flag per 20 ms slice instead of stat()ing five
+    files per 40 ms block. The files stay the truth: `dirty()` only says when to re-read
+    them, and says so at least every INTERRUPT_SAFETY_S as a safety net for a missed event
+    (and always when no watcher could be opened)."""
+
+    def __init__(self, paths, *, opener=None, timeout=0.5):
+        self.event = threading.Event()
+        self._stop = threading.Event()
+        self._last = time.monotonic()
+        self._thread = None
+        dirs = tuple(dict.fromkeys(os.path.dirname(os.path.abspath(p)) for p in paths))
+        if opener is None:
+            from hook.file_wake import open_watch as opener
+        stack = contextlib.ExitStack()
+        try:
+            wait = opener(dirs, stack)
+        except Exception:
+            wait = None
+        if wait is None:
+            stack.close()
+            return
+
+        def watch():
+            with stack:
+                while not self._stop.is_set():
+                    started = time.monotonic()
+                    try:
+                        wait(timeout)
+                    except Exception:
+                        break
+                    # The wait callables do not say whether a change woke them: an early
+                    # return is a change; a full timeout is not (the safety net covers it).
+                    if time.monotonic() - started < timeout * 0.9:
+                        self.event.set()
+            self.event.set()     # dead watcher: dirty() falls back to every check
+
+        self.event.set()         # a flag raised before the watch began is read on the first check
+        self._thread = threading.Thread(target=watch, name="hearwire-interrupts", daemon=True)
+        self._thread.start()
+
+    def alive(self):
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+
+    def dirty(self):
+        """True when the control files may have changed since the last True."""
+        if not self.alive():
+            return True
+        now = time.monotonic()
+        if self.event.is_set():
+            self.event.clear()      # clear BEFORE the caller reads: a later change sets it again
+            self._last = now
+            return True
+        if now - self._last >= INTERRUPT_SAFETY_S:
+            self._last = now
+            return True
+        return False
+
+    def close(self):
+        self._stop.set()
+
+
+_COREAUDIO = []
+_PCM_LOCK = threading.Lock()
+
+
+def _coreaudio_default_getter():
+    """macOS: a callable returning the default output AudioDeviceID, or None elsewhere."""
+    if _COREAUDIO:
+        return _COREAUDIO[0]
+    get = None
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            lib = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+
+            class Address(ctypes.Structure):
+                _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32),
+                            ("element", ctypes.c_uint32)]
+
+            fn = lib.AudioObjectGetPropertyData
+            fn.argtypes = (ctypes.c_uint32, ctypes.POINTER(Address), ctypes.c_uint32, ctypes.c_void_p,
+                           ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p)
+            fn.restype = ctypes.c_int32
+            # kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice ('dOut'),
+            # kAudioObjectPropertyScopeGlobal ('glob'), kAudioObjectPropertyElementMain
+            address = Address(0x644F7574, 0x676C6F62, 0)
+
+            def get():
+                device, size = ctypes.c_uint32(0), ctypes.c_uint32(4)
+                if fn(1, ctypes.byref(address), 0, None, ctypes.byref(size), ctypes.byref(device)) != 0:
+                    return None
+                return int(device.value) or None
+        except Exception:
+            get = None
+    _COREAUDIO.append(get)
+    return get
+
+
 class Speaker:
     def __init__(self, *, headless=False, voice_library=None, preview_only=False, kokoro_preview_voice=None):
         self.c = cfg()
@@ -1547,11 +1664,19 @@ class Speaker:
     def _open(self, private=False):
         if private:
             self._close()
+        if self.stream is not None and self.__dict__.pop("_warm_until", None) is not None:
+            # A warm stream from the last line (speaker_warm_stream): reuse it unless the
+            # default output moved meanwhile, which must reopen on the new device.
+            if self._default_moved():
+                log("out: default device changed while warm; reopening")
+                self._close()
+            else:
+                self._warm_resume = True      # its first write reports the idle underflow
         if self.stream is None:
             if private:
                 self._reinit_portaudio()  # inspect a fresh endpoint list before pinning the stream
             elif MACOS:
-                self._refresh_default_device()   # no endpoint id to compare on macOS: refresh every time
+                self._mac_follow_default()
             else:
                 self._follow_default()
             dev, extra = self._pinned_out(), {}
@@ -1565,11 +1690,16 @@ class Speaker:
                     mode = "follow" if audio_route.follows(self.c, "output_device") else self.c.get("output_device") or "default"
                     log(f"out: Bella -> {name!r} ({mode})")
                     self._last_output = name
-            stream = self.sd.OutputStream(samplerate=SR, channels=getattr(self, "out_channels", 1),
-                                          dtype="float32", device=dev, **extra)
+            try:
+                stream = self.sd.OutputStream(samplerate=SR, channels=getattr(self, "out_channels", 1),
+                                              dtype="float32", device=dev, **extra)
+            except Exception:
+                self._mac_out_id = None       # the next open re-reads the device list
+                raise
             try:
                 stream.start()
             except Exception:
+                self._mac_out_id = None
                 try:
                     stream.close()
                 except Exception:
@@ -1686,8 +1816,14 @@ class Speaker:
                         publish_attempt(SKIP, self._skip_attempt)
             meter = getattr(self, "_playback_meter", None)
             if meter is not None:
-                return meter.write(self.stream, a)
-            return self.stream.write(a)
+                under = meter.write(self.stream, a)
+            else:
+                under = self.stream.write(a)
+            if len(a):
+                self._last_out = a[-1]        # where a fast fade on a cut starts from
+            if self.__dict__.pop("_warm_resume", False):
+                return False                  # a warm stream idled on silence: not an underrun of this line
+            return under
         except Exception as e:
             self._tail = None
             self._clear_meter()
@@ -1778,6 +1914,8 @@ class Speaker:
             try:
                 self._reinit_portaudio()
                 self._out_id = self._default_out_id() or self._out_id   # fresh list = current default
+                if MACOS:
+                    self._mac_out_id = None      # re-read on this reopen as well (as before)
                 self._open()
             except Exception:
                 self._abort()
@@ -1801,6 +1939,103 @@ class Speaker:
         except Exception as e:
             log(f"out: device refresh failed {e!r}")
 
+    def _mac_follow_default(self):
+        """macOS before an open. Re-initialising PortAudio costs 30-150 ms, so it happens only
+        when CoreAudio's default output device id changed since the last open, after an open
+        error, or on every open when that id cannot be read (the old behaviour)."""
+        current = self._mac_default_out_id()
+        known = self.__dict__.get("_mac_out_id")
+        if current is None or known is None or current != known:
+            self._refresh_default_device()
+        self._mac_out_id = current
+
+    @staticmethod
+    def _mac_default_out_id():
+        """CoreAudio's default output AudioDeviceID (about a microsecond), or None."""
+        get = _coreaudio_default_getter()
+        if get is None:
+            return None
+        try:
+            return get()
+        except Exception:
+            return None
+
+    def _default_moved(self):
+        """Cheap check before reusing a warm stream: did the system default output change?"""
+        try:
+            if MACOS:
+                current = self._mac_default_out_id()
+                return current is None or current != self.__dict__.get("_mac_out_id")
+            if WINDOWS:
+                new = self._default_out_id()
+                return bool(new and self._out_id and new != self._out_id)
+        except Exception:
+            return True
+        return False
+
+    def _warm_enabled(self):
+        return bool(self.c.get("speaker_warm_stream", False)) and not self.__dict__.get("_warm_off")
+
+    def _park_stream(self, ttl=None):
+        """speaker_warm_stream: the queue drained and the duck is released, but the stream stays
+        open for `ttl` seconds so a next line skips the open. The duck release has already waited
+        out the device buffer (duck_release_ms >> output latency), so the lines are drained."""
+        if self.stream is None:
+            return
+        self._tail = None
+        self._clear_meter()
+        desktop_receipt.remember_drain(self.__dict__.pop("_wake_lines", ()))
+        ttl = float(self.c.get("speaker_warm_ttl_s", 8.0)) if ttl is None else ttl
+        self._warm_until = time.time() + max(0.0, ttl)
+
+    def _warm_expired(self, now):
+        until = self.__dict__.get("_warm_until")
+        return until is not None and now >= until
+
+    # -- interrupts (T0-7)
+    def start_interrupt_watch(self):
+        """Start the control-file watcher (run() does this). Without it every check reads the files."""
+        if not self.c.get("interrupt_watch", True) or self.__dict__.get("_interrupts") is not None:
+            return self.__dict__.get("_interrupts")
+        watch = InterruptWatch((BARGE, FLUSH, SKIP, HOLD, STOPFLAG))
+        if watch.alive():
+            self._interrupts = watch
+            log("interrupts: watching the control directory")
+        else:
+            log("interrupts: no file watcher here; reading the control files per block")
+        return self.__dict__.get("_interrupts")
+
+    def _interrupts_live(self):
+        watch = self.__dict__.get("_interrupts")
+        return watch is not None and watch.alive()
+
+    def _controls_dirty(self):
+        """Should the control files be read now? Always, unless the watcher runs and saw nothing."""
+        watch = self.__dict__.get("_interrupts")
+        return True if watch is None else watch.dirty()
+
+    def _cut(self):
+        """Stop the sound now. With the watcher on and a short device buffer, end on a 6 ms
+        fade from the last sample and drain it (at most ~30 ms) instead of a hard abort, so a
+        cut does not click; any other case aborts at once, as before."""
+        stream = self.stream
+        last = self.__dict__.pop("_last_out", None)
+        latency = getattr(stream, "latency", None) if stream is not None else None
+        if (stream is not None and last is not None and self._interrupts_live()
+                and isinstance(latency, (int, float)) and 0 < latency <= FADE_MAX_LATENCY_S):
+            try:
+                n = max(2, int(SR * FADE_S))
+                ramp = self.np.linspace(1.0, 0.0, n, dtype=self.np.float32)
+                last = self.np.asarray(last, dtype=self.np.float32)
+                fade = ramp[:, None] * last[None, :] if last.ndim == 1 else ramp * last
+                self._clear_meter()
+                stream.write(fade.astype(self.np.float32))
+                self._close()            # stop() drains the fade (bounded by the short buffer)
+                return
+            except Exception:
+                pass
+        self._abort()
+
     @staticmethod
     def _playback_line(job):
         return job.get("_policy_line") or job.get("reply_line") or job.get("playback_id")
@@ -1817,6 +2052,8 @@ class Speaker:
 
     def _close(self):
         self._tail = None       # a cue tail never carries over to the next burst
+        for attr in ("_warm_until", "_warm_resume", "_last_out"):
+            self.__dict__.pop(attr, None)
         stream, self.stream = self.stream, None
         lines = self.__dict__.pop("_wake_lines", ())
         if stream is None:
@@ -2006,11 +2243,13 @@ class Speaker:
             finally:
                 chunks.close()
 
-    def _playback_chunks(self, piece, cancel=None, **options):
+    def _playback_chunks(self, piece, cancel=None, cache=False, **options):
         # Whole-sentence engines can yield seconds of PCM at once. Return to the
-        # playback controls between 40 ms writes, including for inline notices.
-        block = SR // 25
-        with contextlib.closing(self._synth_piece(piece, cancel, **options)) as chunks:
+        # playback controls between 40 ms writes (20 ms while the interrupt watcher
+        # runs), including for inline notices.
+        block = INTERRUPT_SLICE if self._interrupts_live() else SR // 25
+        source = self._cached_chunks(piece, cancel, **options) if cache else self._synth_piece(piece, cancel, **options)
+        with contextlib.closing(source) as chunks:
             for audio in chunks:
                 if len(audio) <= block:
                     yield audio
@@ -2020,17 +2259,121 @@ class Speaker:
                         return
                     yield audio[start:start + block]
 
-    @staticmethod
-    def _reap(producer, q, timeout=5.0):
-        """Wait (bounded) for a cancelled producer to leave the engine, then drop its leftovers."""
-        producer.join(timeout)
-        if producer.is_alive():
-            log("synth: producer still busy after cancel; the engine lock keeps it from overlapping")
-        while True:
+    # -- PCM cache for fixed speech (T0-10)
+    def _pcm_cache(self):
+        if not self.c.get("pcm_cache_enabled", False):
+            return None
+        store = self.__dict__.get("_pcm")
+        if store is None:
+            with _PCM_LOCK:
+                store = self.__dict__.get("_pcm")
+                if store is None:
+                    from pcm_cache import PcmCache
+                    store = self._pcm = PcmCache(
+                        PCM_CACHE_DIR, max_bytes=float(self.c.get("pcm_cache_max_mb", 32)) * 2**20, log=log)
+        return store
+
+    def _pcm_version(self):
+        version = self.__dict__.get("_pocket_ver")
+        if version is None:
+            version = self._pocket_ver = self._pocket_version()
+        return version
+
+    def _cache_voice_key(self, voice, lang):
+        """Everything that changes how a cached line would sound, or None (not cacheable)."""
+        if lang != "en":
+            return None             # language-pack voices carry no identity to key on
+        c = self.c
+        if voice != "bella":
+            library = getattr(self, "voice_library", None)
+            if library is None:
+                return None
+            entry = library.entry(voice)
+            return ["library", voice, entry.get("sha256"), entry.get("gain_db"), self._pcm_version()]
+        if self.engine == "pocket":
+            return ["pocket", c.get("pocket_voice"), c.get("pocket_gain_db", 0.0),
+                    c.get("pocket_temperature", 0.7), self._pcm_version()]
+        if self.engine == "kokoro":
+            return ["kokoro", c.get("voice"), c.get("lang")]
+        return None
+
+    def _expected_render(self, voice):
+        """The `_render_voice` a synthesis of `voice` reports when nothing fell back."""
+        if voice != "bella":
+            return voice
+        if self.engine == "pocket":
+            return "bella" if self.c.get("pocket_voice") == DEFAULTS["pocket_voice"] else ""
+        return self.c.get("voice", "")
+
+    def _cacheable(self, job, piece, lang):
+        """Fixed speech only: notices, permission lines, confirmation/progress templates; short."""
+        if not self.c.get("pcm_cache_enabled", False) or lang != "en":
+            return False
+        if len(piece) > int(self.c.get("pcm_cache_max_chars", 120)):
+            return False
+        return (job.get("kind") == "notify" or job.get("index") == "notice"
+                or job.get("_policy_priority") in ("permission", "question")
+                or job.get("_progress_kind") in ("opening", "needs"))
+
+    def _cached_chunks(self, piece, cancel=None, *, voice="bella", lang="en", strict=False, **options):
+        """_synth_piece, served from the PCM cache when it holds this line. A hit never takes the
+        engine lock. A miss is synthesized as usual and kept only when it completed in the
+        requested voice (no cancel, no fallback, no lost piece)."""
+        store, key = None, None
+        if not strict:
             try:
-                q.get_nowait()
-            except queue.Empty:
-                break
+                store = self._pcm_cache()
+                identity = self._cache_voice_key(voice, lang) if store is not None else None
+                if identity is not None:
+                    from pcm_cache import cache_key
+                    key = cache_key("piece", identity, piece, self.c.get("speed", 1.0), SR)
+            except Exception as exc:
+                log(f"pcm cache: skipped {type(exc).__name__}")
+                store = key = None
+        if key is not None:
+            hit = store.get(key)
+            if hit is not None:
+                self._render_voice = self._expected_render(voice)
+                yield hit
+                return
+        parts, losses = [], getattr(self, "_synth_losses", 0)
+        with contextlib.closing(self._synth_piece(piece, cancel, voice=voice, lang=lang, strict=strict,
+                                                  **options)) as chunks:
+            for a in chunks:
+                parts.append(a)
+                yield a
+        if (key is not None and parts and not (cancel is not None and cancel.is_set())
+                and losses == getattr(self, "_synth_losses", 0)
+                and getattr(self, "_render_voice", "") == self._expected_render(voice)):
+            try:
+                store.put(key, self.np.concatenate(parts))
+            except Exception as exc:
+                log(f"pcm cache: not kept {type(exc).__name__}")
+
+    @staticmethod
+    def _reap(producer, q, timeout=0.05):
+        """Drop a cancelled producer's leftovers without holding up the next job. A producer still
+        inside the engine (a Kokoro sentence cannot be interrupted) is joined on a daemon thread;
+        the engine lock already keeps it from overlapping the next synthesis."""
+        def drain():
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+        producer.join(timeout)
+        if not producer.is_alive():
+            drain()
+            return
+
+        def later():
+            producer.join(5.0)
+            if producer.is_alive():
+                log("synth: producer still busy after cancel; the engine lock keeps it from overlapping")
+            drain()
+
+        threading.Thread(target=later, name="hearwire-reap", daemon=True).start()
 
     # -- one job: producer thread synthesizes ahead, main thread streams
     def speak(self, job, name=None):
@@ -2394,6 +2737,7 @@ class Speaker:
                         has_audio = False
                         with contextlib.closing(self._playback_chunks(
                                 p, cancel, voice=voice, lang=job["language"],
+                                cache=self._cacheable(job, p, job["language"]),
                                 first_piece=index == 0 and job.get("kind") != "notify")) as chunks:
                             for a in chunks:
                                 if (job.get("reply_line") or job.get("_policy_line")) and not has_audio:
@@ -2445,16 +2789,22 @@ class Speaker:
                 st["paused"] = True
                 return
             if not progress_pending:
+                self._ack(job, st)          # T2-9: a soft tone while the first words synthesize
                 self._announce_job(job, st)
             if job.get("session") and not progress_pending:
                 self.last_session = job["session"]      # only once its audio is on the way
             tone = Tone(self.tone_sos, self.c.get("output_gain_db", 0.0))
+            # With the interrupt watcher the control files are read only when it saw a change
+            # (or its safety interval passed), and an idle consumer wakes every 20 ms, not 100.
+            idle_wait = .02 if self._interrupts_live() else .1
             while True:
                 try:
-                    a = q.get(timeout=.1)
+                    a = q.get(timeout=idle_wait)
                 except queue.Empty:
                     # Synthesis can pause between words. Listen for interruption
                     # even while there is no next chunk to wake this consumer.
+                    if not self._controls_dirty():
+                        continue
                     if self._audio_started and (take_skip(SKIP, playing=True) or line_skip_pending(SKIP, playback_line)):
                         st["skipped"] = True
                         break
@@ -2471,12 +2821,14 @@ class Speaker:
                 if progress_pending and desktop_policy.progress_obsolete(SPOOL, job):
                     st["obsolete"] = True
                     return
-                if self._audio_started and (take_skip(SKIP, playing=True) or line_skip_pending(SKIP, playback_line)):
+                boundary = a is END or a is FAILED_END
+                dirty = boundary or self._controls_dirty()   # sentence boundaries always read the files
+                if dirty and self._audio_started and (take_skip(SKIP, playing=True) or line_skip_pending(SKIP, playback_line)):
                     st["skipped"] = True
                     break
-                if os.path.exists(BARGE):
+                if dirty and os.path.exists(BARGE):
                     break
-                if a is END or a is FAILED_END:
+                if boundary:
                     if caption_piece is not None:
                         meter.caption_boundary(failed=a is FAILED_END)
                     if not progress_pending:
@@ -2513,9 +2865,9 @@ class Speaker:
                     if st.get("inline_barge") or st.get("skipped"):
                         break
                     continue
-                if os.path.exists(FLUSH):
+                if dirty and os.path.exists(FLUSH):
                     break
-                if _holding():
+                if dirty and _holding():
                     st["paused"] = True
                     break
                 if progress_pending:
@@ -2557,10 +2909,10 @@ class Speaker:
             cancel.set()        # however playback ended, the producer stops between chunks
             try:
                 if os.path.exists(BARGE):
-                    self._abort()
+                    self._cut()
                     _speaking_off()
                 elif st.get("skipped"):
-                    self._abort()  # Drop device buffers before waiting for the producer.
+                    self._cut()  # Drop device buffers before waiting for the producer.
                 elif meter is not None:
                     if exhausted:
                         meter.finish(self.stream)
@@ -2592,13 +2944,15 @@ class Speaker:
             spoken_log(self.c, job, pieces)
             voice = self._job_voice(job)
             for index, p in enumerate(pieces):
-                with contextlib.closing(self._playback_chunks(p, voice=voice, lang=lang)) as chunks:
+                with contextlib.closing(self._playback_chunks(
+                        p, voice=voice, lang=lang, cache=self._cacheable(dict(job, kind="notify"), p, lang))) as chunks:
                     for a in chunks:
-                        if os.path.exists(BARGE):
-                            return
-                        if self._audio_started and (take_skip(SKIP, playing=True) or line_skip_pending(SKIP, playback_line)):
-                            log("skip: cut inline notification")
-                            return
+                        if self._controls_dirty():
+                            if os.path.exists(BARGE):
+                                return
+                            if self._audio_started and (take_skip(SKIP, playing=True) or line_skip_pending(SKIP, playback_line)):
+                                log("skip: cut inline notification")
+                                return
                         if meter is not None:
                             meter.describe(job, getattr(self, "_render_voice", ""))
                         if caption_piece is not None:
@@ -2657,6 +3011,12 @@ class Speaker:
         text = self.spk.transport_safe(self.spk.phrase(label, lang=lang), lang=lang)
         if text and text[-1] not in ".!?":
             text += "."     # a full stop gives the lone name a finished tone, not a hanging one
+        store, disk_key = self._name_store(text, voice, lang)
+        if disk_key is not None:
+            a = store.get(disk_key)          # a name from an earlier run: no synthesis at all
+            if a is not None:
+                self._keep_name(key, a)
+                return a
         parts = []
         if text:
             with contextlib.closing(self._synth_piece(text, voice=voice, lang=lang)) as chunks:
@@ -2666,10 +3026,53 @@ class Speaker:
             return None          # the cue still plays
         if voice != "bella" and voice not in self._states:
             return a  # retry the requested voice after its state is installed
+        self._keep_name(key, a)
+        if disk_key is not None and getattr(self, "_render_voice", "") == self._expected_render(voice):
+            try:
+                store.put(disk_key, a)
+            except Exception as exc:
+                log(f"pcm cache: name not kept {type(exc).__name__}")
+        return a
+
+    def _keep_name(self, key, a):
         self._names[key] = a
         while len(self._names) > NAME_CACHE:
             self._names.popitem(last=False)
-        return a
+
+    def _name_store(self, text, voice, lang):
+        """(PcmCache, key) for a spoken thread name kept across restarts, or (None, None)."""
+        if not text:
+            return None, None
+        try:
+            store = self._pcm_cache()
+            identity = self._cache_voice_key(voice, lang) if store is not None else None
+            if identity is None:
+                return None, None
+            from pcm_cache import cache_key
+            return store, cache_key("name", identity, text, self.c.get("speed", 1.0), SR)
+        except Exception as exc:
+            log(f"pcm cache: name lookup skipped {type(exc).__name__}")
+            return None, None
+
+    def _ack(self, job, st):
+        """T2-9 (ack_earcon): the moment a final reply is picked up, a soft ~45 ms tone says it
+        was heard while its first words are still being synthesized. Not for a resumed line,
+        a progress update, or a thread switch (its cue already says it)."""
+        if (not self.c.get("ack_earcon", False) or st.get("acked") or st["piece"]
+                or job.get("resumed") or not final_reply(job)):
+            return
+        ann = st.get("announce")
+        if ann is not None and (self.c.get("switch_cue", True) or ann[1] is not None):
+            return                  # the switch cue or the thread's name is about to sound
+        st["acked"] = True
+        try:
+            from pcm_cache import ack_earcon
+            wave = ack_earcon(SR, float(self.c.get("ack_earcon_gain", 0.06)))
+        except Exception as exc:
+            log(f"ack: earcon skipped {type(exc).__name__}")
+            return
+        st.setdefault("stamps", {}).setdefault("ack_write", time.time())
+        self._write(wave)
 
     def _announce_job(self, job, st):
         ann = st["announce"]
@@ -2762,6 +3165,9 @@ class Speaker:
                     meter._close_captions()
                     log("captions: power notifications unavailable")
             wait = open_watch((SPOOL, os.path.dirname(STOPFLAG)), lifetime)
+            watch = self.start_interrupt_watch()
+            if watch is not None:
+                lifetime.callback(watch.close)
             self._run(wait)
 
     def _run(self, wait):
@@ -2861,13 +3267,21 @@ class Speaker:
                 continue
             if release_at and now >= release_at:
                 self.duck.release()
-                self._close()
+                if self._warm_enabled() and self.stream is not None:
+                    self._park_stream()      # T0-6: unduck now, close only once idle
+                else:
+                    self._close()
                 _speaking_off()
                 release_at = None
+            if self._warm_expired(now):
+                self._close()
             self.duck.retry_repair()
             delay = min(.75 if wait else poll, self.spool_reader.retry_delay(names))
             if release_at is not None:
                 delay = min(delay, max(0, release_at - time.time()))
+            warm_until = self.__dict__.get("_warm_until")
+            if warm_until is not None:
+                delay = min(delay, max(0, warm_until - time.time()))
             if now < down_until and _pending():
                 delay = min(delay, max(0, down_until - time.time()))
             if wait is not None:

@@ -86,12 +86,30 @@ def authorized(root, header):
     return entry if isinstance(device, str) and store.ID.fullmatch(device) else None
 
 
-def follow(path, stop):
-    """Yield complete records and idle ticks, draining the old inode before reopening."""
+def _follow_watch(open_watch, path, directories, lifetime):
+    """One wait callable for the log and any extra directories; the log alone if those cannot be watched."""
+    if directories:
+        # On Windows files=True watches each path's parent: name a child so the directory itself is watched.
+        extra = tuple(Path(d) / "_" for d in directories) if os.name == "nt" else tuple(directories)
+        wait = open_watch((path, *extra), lifetime, files=True)
+        if wait is not None:
+            return wait
+    return open_watch((path,), lifetime, files=True)
+
+
+def follow(path, stop, watch=None):
+    """Yield complete records and idle ticks, draining the old inode before reopening.
+
+    A change in a `watch` directory also ends an idle wait. By default that is the log's sibling
+    render/ directory when it exists, so a phone part receipt is picked up at once, not on the
+    next 0.35 s tick."""
     from hook.file_wake import open_watch
 
+    if watch is None:
+        sibling = Path(path).parent / "render"
+        watch = (sibling,) if sibling.is_dir() else ()
     with hub_retention.open_tail(path) as initial, ExitStack() as lifetime:
-        wait = open_watch((path,), lifetime, files=True)
+        wait = _follow_watch(open_watch, path, watch, lifetime)
         initial.seek(0, 2)
         yield None
         stream = initial
@@ -123,7 +141,7 @@ def follow(path, stop):
                         stream.close()
                         stream = replacement
                         lifetime.close()
-                        wait = open_watch((path,), lifetime, files=True)
+                        wait = _follow_watch(open_watch, path, watch, lifetime)
                         fragment = b""
                         oversized = False
                     elif stat.st_size < stream.tell():
@@ -256,6 +274,17 @@ class Hub:
             self.verification.prewarm()
         except Exception:
             print("Speaker verification prewarm unavailable", file=sys.stderr)
+
+    def prewarm_stt_async(self):
+        """Hide the Whisper cold load behind the user's speech: a mic opened or a wake claim arrived."""
+        start = getattr(self.stt, "prewarm_async", None)
+        if start is None:
+            return False
+        try:
+            return start()
+        except Exception as exc:
+            print(f"STT prewarm: {type(exc).__name__}", file=sys.stderr)
+            return False
 
     def set_language(self, code, device):
         from hook import routing
@@ -1721,6 +1750,7 @@ class Handler(HTTPHandler):
                 result = self.hub.reply_windows.claim(key, self.device, wake=wake_claim)
                 if not result:
                     return self.talkback_error(409, "window_unavailable", "reply window expired or unavailable")
+                self.hub.prewarm_stt_async()   # a claimed window (or wake word) means an upload is coming
                 if not device_scope.permits(self, result["origin"]):
                     return t3_controls.error(self, 403, "forbidden")
                 offered = self.hub.cards.ask_windows.get(key)
@@ -1792,6 +1822,8 @@ class Handler(HTTPHandler):
         if not obj["on"] and thread and store.THREAD.fullmatch(thread):
             event["skip"] = thread
         store.append_event(self.hub.root, event)
+        if obj["on"]:
+            self.hub.prewarm_stt_async()   # the clip follows when this mic closes
         self.reply({"ok": True, "holding": event["on"]})
 
     def suggest_utterance(self, text, sessions, target=None, hint=None):
