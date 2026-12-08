@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en" data-scheme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hearwire</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="panel" class="panel" data-mode="expanded" aria-label="Hearwire">
+    <div class="backdrop" aria-hidden="true"></div>
+
+    <!-- ═════════════ Expanded panel ═════════════ -->
+    <div id="expanded" class="view-expanded">
+      <header id="header" class="header" data-hotspot="header">
+        <button id="btn-back" class="icon-btn" type="button" title="Back" aria-label="Back" hidden></button>
+        <div id="header-title" class="brand text-glass" role="heading" aria-level="1">Hearwire</div>
+        <button id="btn-conn" class="chip hide-pinned" type="button" title="Open Health" hidden></button>
+        <button id="btn-pin" class="icon-btn pin-btn" type="button" title="Pin" aria-label="Pin" aria-pressed="false" data-hotspot="pin"></button>
+        <button id="btn-compact" class="icon-btn sm hide-pinned" type="button" title="Collapse to a small strip" aria-label="Collapse"></button>
+        <button id="btn-close" class="icon-btn sm hide-pinned" type="button" title="Close" aria-label="Close"></button>
+      </header>
+      <div id="header-line" class="hairline off"></div>
+
+      <main id="pages" class="pages">
+        <!-- Home -->
+        <section id="page-home" class="page" data-page="home">
+          <div class="hero">
+            <button id="portrait" class="portrait" type="button" title="Hearwire" aria-label="Bella" data-hotspot="portrait">
+              <img id="portrait-img" alt="" draggable="false" hidden>
+              <svg id="portrait-fallback" class="portrait-fallback" viewBox="0 0 80 80" aria-hidden="true">
+                <defs>
+                  <radialGradient id="pf-bg" cx="50%" cy="35%" r="70%"><stop offset="0" stop-color="#4a3c5a"/><stop offset="1" stop-color="#1a1420"/></radialGradient>
+                  <linearGradient id="pf-hair" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#DBCCE8"/><stop offset="1" stop-color="#8f7aa6"/></linearGradient>
+                </defs>
+                <rect width="80" height="80" fill="url(#pf-bg)"/>
+                <path d="M16 80c2-16 12-25 24-25s22 9 24 25z" fill="#2b2233"/>
+                <path d="M22 44c-4-20 6-32 18-32s22 12 18 32c-2-9-6-15-18-17-12 2-16 8-18 17z" fill="url(#pf-hair)"/>
+                <ellipse cx="40" cy="38" rx="12.5" ry="15" fill="#f2e6ef"/>
+                <path d="M27 36c3-11 10-14 13-14s10 3 13 14c-4-6-8-8-13-8s-9 2-13 8z" fill="url(#pf-hair)"/>
+                <ellipse cx="35" cy="39" rx="1.6" ry="1.9" class="pf-eye" fill="var(--accent)"/>
+                <ellipse cx="45" cy="39" rx="1.6" ry="1.9" class="pf-eye" fill="var(--accent)"/>
+              </svg>
+              <span class="halo" aria-hidden="true"></span>
+            </button>
+            <div class="hero-text text-glass">
+              <div id="status-label" class="status-label">
+                <span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span id="status-icon" hidden></span>
+                <span id="status-text">Last routed</span>
+              </div>
+              <div id="hero-title" class="hero-title" role="heading" aria-level="2">&nbsp;</div>
+              <div class="hero-meta">
+                <span id="hero-icons" class="hero-icons"></span>
+                <span class="hero-controls">
+                  <button id="btn-mute" class="glass-btn" type="button" title="Mute" aria-label="Mute" aria-pressed="false" data-hotspot="mute"></button>
+                  <button id="btn-skip" class="glass-btn" type="button" title="Skip" aria-label="Skip" data-hotspot="skip"></button>
+                </span>
+              </div>
+            </div>
+          </div>
+          <canvas id="wave" class="wave" aria-hidden="true"></canvas>
+          <div id="captions" class="captions" aria-live="polite">
+            <div id="captions-inner" class="captions-inner"></div>
+          </div>
+          <div id="inbox" class="inbox" hidden></div>
+          <footer id="footer" class="footer">
+            <button id="speaker-pill" class="speaker-pill" type="button" aria-haspopup="menu" aria-expanded="false" title="Choose where Bella speaks">
+              <span id="speaker-os" class="os-icon"></span>
+              <span id="speaker-name" class="name">Speaker</span>
+              <span class="chev" id="speaker-chev"></span>
+            </button>
+            <span class="spacer"></span>
+            <nav class="nav" aria-label="Pages">
+              <button id="nav-threads" class="icon-btn" type="button" title="Threads" aria-label="Threads"></button>
+              <button id="nav-needs" class="icon-btn" type="button" title="Needs attention" aria-label="Needs attention"></button>
+              <button id="nav-health" class="icon-btn" type="button" title="Health" aria-label="Health"></button>
+              <button id="nav-settings" class="icon-btn" type="button" title="Settings" aria-label="Settings"></button>
+            </nav>
+          </footer>
+          <div id="speaker-catch" class="scrim-catch" hidden></div>
+          <div id="speaker-pop" class="popover" role="menu" hidden></div>
+        </section>
+
+        <!-- Threads -->
+        <section id="page-threads" class="page" data-page="threads" hidden>
+          <div class="scroll" id="threads-list"></div>
+        </section>
+
+        <!-- One thread -->
+        <section id="page-thread" class="page" data-page="thread" hidden>
+          <div class="scroll" id="thread-body"></div>
+          <form id="composer" class="composer" autocomplete="off">
+            <textarea id="reply" class="field" rows="1" placeholder="Reply…" aria-label="Reply"></textarea>
+            <button id="send" class="icon-btn send-btn" type="submit" title="Send" aria-label="Send" disabled></button>
+          </form>
+        </section>
+
+        <!-- Needs attention -->
+        <section id="page-needs" class="page" data-page="needs" hidden>
+          <div class="scroll" id="needs-body"></div>
+        </section>
+
+        <!-- Health -->
+        <section id="page-health" class="page" data-page="health" hidden>
+          <div class="scroll" id="health-body"></div>
+        </section>
+
+        <!-- Settings -->
+        <section id="page-settings" class="page" data-page="settings" hidden>
+          <div class="scroll" id="settings-body"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- ═════════════ Compact strip ═════════════ -->
+    <div id="strip" class="view-strip" data-hotspot="strip">
+      <span class="strip-grip" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <button id="strip-face" class="portrait strip-face" type="button" title="Hearwire" aria-label="Bella" data-hotspot="portrait">
+        <img id="strip-img" alt="" draggable="false" hidden>
+        <span class="halo" aria-hidden="true"></span>
+      </button>
+      <div id="strip-middle" class="strip-middle text-glass" title="Double-click to expand">
+        <div class="strip-line">
+          <span id="strip-dot" class="state-dot"></span>
+          <span id="strip-brand" class="brand-icon sm" hidden></span>
+          <span id="strip-title" class="t">Hearwire</span>
+        </div>
+        <canvas id="strip-wave" class="strip-wave" aria-hidden="true"></canvas>
+      </div>
+      <div class="strip-controls">
+        <button id="strip-pin" class="icon-btn sm pin-btn" type="button" title="Pin" aria-label="Pin" aria-pressed="false" data-hotspot="pin"></button>
+        <button id="strip-mute" class="glass-btn" type="button" title="Mute" aria-label="Mute" aria-pressed="false" data-hotspot="mute"></button>
+        <button id="strip-skip" class="glass-btn" type="button" title="Skip" aria-label="Skip" data-hotspot="skip"></button>
+        <button id="strip-expand" class="icon-btn sm" type="button" title="Expand to the full panel" aria-label="Expand" data-hotspot="expand"></button>
+      </div>
+    </div>
+
+    <div class="bloom" aria-hidden="true"></div>
+    <canvas id="glow" class="glow" aria-hidden="true"></canvas>
+    <div class="rim" aria-hidden="true"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
